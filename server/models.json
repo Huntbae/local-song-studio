@@ -1,0 +1,185 @@
+{
+  "local": [
+    {
+      "id": "sep",
+      "name": "보컬 분리",
+      "use": "곡에서 노래만 떼어 내 악보를 받아 적습니다",
+      "required": true,
+      "source": "seanghay/uvr_models (Kim_Vocal_2)",
+      "license": "UVR 공개 모델",
+      "files": [
+        {
+          "path": "Kim_Vocal_2.onnx",
+          "url": "https://huggingface.co/seanghay/uvr_models/resolve/main/Kim_Vocal_2.onnx",
+          "size": 66759214,
+          "sha256": "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b"
+        }
+      ]
+    },
+    {
+      "id": "pitch",
+      "name": "노래 음높이 추적 (RMVPE)",
+      "use": "악보의 음을 정확하게 받아 적습니다 (없으면 기본 방식으로 동작)",
+      "required": true,
+      "source": "lj1995/VoiceConversionWebUI",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "rmvpe.onnx",
+          "url": "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.onnx",
+          "size": 361688443,
+          "sha256": "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd"
+        }
+      ]
+    },
+    {
+      "id": "align",
+      "name": "가사 맞춤 (MMS 강제 정렬)",
+      "use": "가사를 노래의 제자리에 붙입니다 (없으면 받아쓰기 시각으로 맞춤)",
+      "required": true,
+      "source": "onnx-community/mms-300m-1130-forced-aligner-ONNX",
+      "license": "CC-BY-NC 4.0 (비상업용)",
+      "files": [
+        {
+          "path": "mms_fa.onnx",
+          "url": "https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main/onnx/model.onnx",
+          "size": 1262529881,
+          "sha256": "429e5d05c62acc8a9264db874a1b131e359fc626e40c253ac7b1fe52b11149b4"
+        },
+        {
+          "path": "mms_fa_vocab.json",
+          "url": "https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main/vocab.json",
+          "size": 351
+        }
+      ]
+    },
+    {
+      "id": "cover",
+      "name": "악보로 곡 만들기 (ACE-Step cover)",
+      "use": "「이 악보로 곡 만들기」에만 필요합니다",
+      "required": false,
+      "source": "ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit (+ 8bit의 fsq)",
+      "license": "MIT",
+      "files": [
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/LICENSE",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/LICENSE",
+          "size": 1546
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/config.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/config.json",
+          "size": 908
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/model.safetensors",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/model.safetensors",
+          "size": 2740412807,
+          "sha256": "ce9b0ec846b6ba3f21ed7ca265015a6070240a675e2628f0428eb09da81a1164"
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/vae.safetensors",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/vae.safetensors",
+          "size": 337483555,
+          "sha256": "471cfeebb4e5bd824578d39b2023703ffd51bce8c9103bc30824c225209685a9"
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/added_tokens.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/added_tokens.json",
+          "size": 707
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/config.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/config.json",
+          "size": 1359
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/model.safetensors",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/model.safetensors",
+          "size": 1191586416,
+          "sha256": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd"
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/special_tokens_map.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/special_tokens_map.json",
+          "size": 613
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/tokenizer.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/tokenizer.json",
+          "size": 11423705,
+          "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a"
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/text_encoder/tokenizer_config.json",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit/resolve/main/text_encoder/tokenizer_config.json",
+          "size": 5404
+        },
+        {
+          "path": "ACE-Step-1.5-XL-Turbo-cover-4bit/fsq.safetensors",
+          "url": "https://huggingface.co/ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-8bit/resolve/main/fsq.safetensors",
+          "size": 420148465,
+          "sha256": "f3a5d11522706325b1b84cfcd53ccd9299040b1c34ab8ef29bd4ef1131d28e5a"
+        }
+      ]
+    }
+  ],
+  "mlx": [
+    {
+      "role": "music",
+      "id": "ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-4bit",
+      "name": "작곡 (ACE-Step 1.5 XL Turbo)",
+      "use": "곡을 만듭니다",
+      "required": true,
+      "size": 3080000000
+    },
+    {
+      "role": "chat",
+      "id": "mlx-community/gemma-3-12b-it-4bit",
+      "name": "작사 (Gemma 3 12B)",
+      "use": "가사를 대신 써 주고, 스타일 설명을 다듬습니다",
+      "required": true,
+      "size": 8030000000
+    },
+    {
+      "role": "asr",
+      "id": "mlx-community/Qwen3-ASR-0.6B-8bit",
+      "name": "받아쓰기 (Qwen3-ASR)",
+      "use": "가사 없이 올린 곡의 가사를 듣고 적습니다",
+      "required": true,
+      "size": 1010000000
+    },
+    {
+      "role": "ttsDesign",
+      "id": "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit",
+      "name": "목소리 (Qwen3-TTS VoiceDesign)",
+      "use": "글을 읽어 주는 목소리를 만듭니다",
+      "required": false,
+      "size": 2390000000
+    },
+    {
+      "role": "ttsClone",
+      "id": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+      "name": "목소리 따라 하기 (Qwen3-TTS Base)",
+      "use": "녹음한 목소리로 읽습니다",
+      "required": false,
+      "size": 2420000000
+    },
+    {
+      "role": "sfx",
+      "id": "ddalcu/Stable-Audio-3-Small-SFX-MLX-Serve",
+      "name": "효과음 (Stable Audio 3 Small)",
+      "use": "효과음을 만듭니다",
+      "required": false,
+      "size": 2270000000
+    },
+    {
+      "role": "image",
+      "id": "Runpod/FLUX.2-klein-4B-mflux-4bit",
+      "name": "커버 그림 (FLUX.2 klein 4B)",
+      "use": "곡의 커버 이미지를 만듭니다",
+      "required": false,
+      "size": 4610000000
+    }
+  ]
+}
