@@ -1,4 +1,4 @@
--- 로컬 작곡 스튜디오 실행기
+-- 송작가 실행기
 -- 앱을 열면 서버를 켜고 브라우저로 화면을 연다. 앱을 끝내면 서버도 끈다.
 property studioURL : "http://localhost:4170"
 
@@ -10,7 +10,7 @@ on run
 	try
 		do shell script helper() & " start"
 	on error errText
-		display dialog "로컬 작곡 스튜디오를 시작하지 못했습니다." & return & return & errText buttons {"확인"} default button 1 with icon stop
+		display dialog "송작가를 시작하지 못했습니다." & return & return & errText buttons {"확인"} default button 1 with icon stop
 		quit
 		return
 	end try

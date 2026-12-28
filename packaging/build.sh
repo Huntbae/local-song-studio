@@ -1,18 +1,18 @@
 #!/bin/zsh
 # 맥용 앱(.app)과 설치 파일(.dmg)을 만든다.
 #   zsh packaging/build.sh
-# 결과: dist/LocalSongStudio-<버전>-arm64.dmg
+# 결과: dist/SongJakga-<버전>-arm64.dmg
 # 필요한 것: 맥(애플 실리콘), 인터넷(Node 실행 파일을 처음 한 번 받는다). Xcode는 필요 없다.
 set -e
 setopt null_glob
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 NODE_VERSION="v26.15.1"   # 함께 넣는 Node (LTS)
-APP_NAME="로컬 작곡 스튜디오"
-BUNDLE_ID="io.github.huntbae.localsongstudio"
+APP_NAME="송작가"
+BUNDLE_ID="io.github.huntbae.songjakga"
 VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' package.json | head -1)"
 DIST="$ROOT/dist"; STAGE="$DIST/stage"; APP="$STAGE/$APP_NAME.app"; CACHE="$ROOT/packaging/.cache"
-DMG="$DIST/LocalSongStudio-$VERSION-arm64.dmg"
+DMG="$DIST/SongJakga-$VERSION-arm64.dmg"
 
 echo "▶ $APP_NAME $VERSION 꾸러미 만들기"
 rm -rf "$STAGE" "$DMG"; mkdir -p "$STAGE" "$CACHE"
@@ -66,7 +66,7 @@ setp CFBundleShortVersionString "$VERSION"
 setp CFBundleVersion "$VERSION"
 setp LSMinimumSystemVersion "13.5"
 setp LSApplicationCategoryType "public.app-category.music"
-setp NSHumanReadableCopyright "로컬 작곡 스튜디오 $VERSION"
+setp NSHumanReadableCopyright "송작가 $VERSION"
 $PB -c "Delete :LSRequiresCarbon" "$PL" 2>/dev/null || true
 rm -f "$RES/Assets.car"; $PB -c "Delete :CFBundleIconName" "$PL" 2>/dev/null || true
 
