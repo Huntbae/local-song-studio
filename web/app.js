@@ -1,4 +1,4 @@
-// 로컬 작곡 스튜디오 — 화면 동작
+// 송작가 — 화면 동작
 import { openScoreEditor } from './score-editor.js';
 import { openSetup } from './setup.js';
 

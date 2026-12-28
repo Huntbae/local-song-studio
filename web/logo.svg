@@ -1,0 +1,22 @@
+<!-- 송작가 로고: 펜촉(작가) 안에 음표(송) -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#ffa03a"/><stop offset="0.5" stop-color="#ff4d5e"/><stop offset="1" stop-color="#c93df0"/>
+  </linearGradient>
+  <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#fff" stop-opacity="0.22"/><stop offset="0.55" stop-color="#fff" stop-opacity="0"/>
+  </linearGradient></defs>
+<rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+
+  <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+    <path fill="#fff" d="M436 186H588Q610 186 617 208C640 296 712 372 712 484C712 608 592 724 512 846C432 724 312 608 312 484C312 372 384 296 407 208Q414 186 436 186Z"/>
+    <g fill="#000">
+      <ellipse cx="482" cy="566" rx="64" ry="47" transform="rotate(-22 482 566)"/>
+      <rect x="518" y="322" width="27" height="244" rx="4"/>
+      <path d="M531 322C552 398 646 402 630 506C620 462 590 446 545 438Z"/>
+      <rect x="506" y="606" width="12" height="244"/>
+    </g>
+  </mask>
+  <g transform="translate(512 516) scale(1.1) translate(-512 -516)"><rect x="0" y="0" width="1024" height="1024" fill="#fff" mask="url(#m)"/></g>
+</svg>

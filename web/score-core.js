@@ -435,7 +435,7 @@ export function toMusicXML(score, opts = {}) {
   let x = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">\n';
   x += '<score-partwise version="3.1">\n';
   x += `  <work><work-title>${esc(score.title || '제목 없음')}</work-title></work>\n`;
-  x += '  <identification><encoding><software>로컬 작곡 스튜디오</software></encoding></identification>\n';
+  x += '  <identification><encoding><software>송작가</software></encoding></identification>\n';
   x += `  <part-list><score-part id="P1"><part-name>${piano ? 'Piano' : 'Melody'}</part-name></score-part></part-list>\n  <part id="P1">\n`;
   let prevHyphen = false;
   for (const bar of bars) {
