@@ -1,0 +1,9 @@
+{
+  "name": "local-song-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "로컬 작사·작곡·악보 스튜디오",
+  "scripts": { "start": "node server/server.mjs" },
+  "dependencies": { "onnxruntime-node": "^1.20.0" }
+}

@@ -1,0 +1,19 @@
+# 받은 부품·모델·만든 곡은 올리지 않는다
+node_modules/
+models/
+data/
+dist/
+packaging/.cache/
+싱크율 검토 자료/
+# 시험하면서 생긴 결과물
+test/*.json
+test/*.wav
+test/*.bin
+test/*.mid
+test/*.musicxml
+test/*.txt
+test/beat/
+test/cover/
+test/retune/
+test/synth/
+.DS_Store
