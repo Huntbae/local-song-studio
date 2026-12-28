@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>로컬 작곡 스튜디오</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff5a36'/%3E%3Cpath d='M13 22V9l11-2v12' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10.5' cy='22' r='3' fill='white'/%3E%3Ccircle cx='21.5' cy='19.5' r='3' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- 왼쪽 메뉴 -->
+  <aside id="sidebar">
+    <div class="logo"><span class="logo-mark"></span><span class="logo-text">로컬 작곡 스튜디오</span></div>
+    <nav id="nav">
+      <button data-view="create" class="active"><i data-ic="spark"></i>만들기</button>
+      <button data-view="library"><i data-ic="library"></i>보관함</button>
+      <button data-view="liked"><i data-ic="heart"></i>좋아요</button>
+      <button data-view="trash"><i data-ic="trash"></i>휴지통</button>
+    </nav>
+    <div class="side-section">
+      <div class="side-title">작업공간 <button id="ws-add" class="mini" title="작업공간 추가">+</button></div>
+      <div id="ws-list"></div>
+    </div>
+    <div class="side-bottom">
+      <div id="status-box" class="status-box">
+        <div class="status-row"><span id="st-dot" class="dot"></span><span id="st-text">모델 서버 확인 중…</span></div>
+        <div id="st-detail" class="status-detail"></div>
+        <div class="status-more">설치 상태 보기 ›</div>
+      </div>
+      <div class="local-badge">이 맥 안에서만 동작 · 크레딧 없음</div>
+    </div>
+  </aside>
+
+  <!-- 만들기 패널 -->
+  <section id="create">
+    <div class="create-top">
+      <div class="tabs" id="kind-tabs" role="tablist">
+        <button data-kind="song" class="active">노래</button>
+        <button data-kind="speech">음성</button>
+        <button data-kind="sound">효과음</button>
+        <button data-kind="upload">오디오 → 악보</button>
+      </div>
+    </div>
+    <div class="create-scroll">
+      <!-- 노래 -->
+      <div class="kind-pane" data-pane="song">
+        <div class="seg" id="mode-seg"><button data-mode="simple">간단</button><button data-mode="advanced" class="active">고급</button></div>
+
+        <div id="simple-pane" hidden>
+          <div class="field">
+            <div class="field-head"><span>어떤 노래를 만들까요?</span></div>
+            <textarea id="simple-prompt" rows="5" placeholder="예: 첫눈 오는 날 옛 친구를 떠올리는 잔잔한 어쿠스틱 발라드"></textarea>
+            <div class="hint">설명만 적으면 가사와 스타일을 이 맥의 언어 모델이 쓰고, 바로 곡과 악보까지 만듭니다.</div>
+          </div>
+          <div class="row">
+            <label class="switch"><input type="checkbox" id="simple-inst"><span></span>연주곡 (가사 없음)</label>
+            <label class="inline">가사 언어 <select id="simple-lang"><option value="ko">한국어</option><option value="en">영어</option><option value="ja">일본어</option></select></label>
+          </div>
+        </div>
+
+        <div id="advanced-pane">
+          <div class="field">
+            <div class="field-head"><span>가사</span>
+              <span class="head-actions">
+                <label class="switch small"><input type="checkbox" id="inst"><span></span>연주곡</label>
+                <button class="icon-btn" id="lyrics-clear" title="가사 지우기"><i data-ic="eraser"></i></button>
+              </span>
+            </div>
+            <textarea id="lyrics" rows="11" placeholder="[Verse]&#10;가사를 한 줄씩 적어 주세요&#10;적은 줄마다 그대로 노래합니다&#10;&#10;[Chorus]&#10;대괄호로 구성을 표시하면 좋아요"></textarea>
+            <div class="ai-row">
+              <input id="lyrics-prompt" type="text" placeholder="주제를 적으면 가사를 써 드려요 (예: 겨울 바다, 이별)">
+              <select id="lyrics-lang" title="가사 언어"><option value="ko">한국어</option><option value="en">영어</option><option value="ja">일본어</option></select>
+              <button id="lyrics-write" class="btn ghost"><i data-ic="spark"></i>가사 쓰기</button>
+            </div>
+            <div class="ai-row second">
+              <button id="lyrics-polish" class="btn tiny">지금 가사 다듬기</button>
+              <span id="lyrics-ai-state" class="hint"></span>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-head"><span>스타일</span>
+              <span class="head-actions"><button class="icon-btn" id="style-clear" title="스타일 지우기"><i data-ic="eraser"></i></button></span>
+            </div>
+            <textarea id="style" rows="3" maxlength="1000" placeholder="예: 잔잔한 어쿠스틱 발라드, 따뜻한 남성 보컬, 피아노, 92 bpm"></textarea>
+            <div class="counter"><span id="style-count">0</span>/1000</div>
+            <div class="chips-wrap"><button class="icon-btn" id="chips-refresh" title="다른 추천 보기"><i data-ic="refresh"></i></button><div id="chips" class="chips"></div></div>
+          </div>
+
+          <details class="more" id="more">
+            <summary>세부 설정 <span class="hint" id="more-summary"></span></summary>
+            <div class="grid2">
+              <label>보컬 <select id="opt-vocal"><option value="auto">자동</option><option value="male">남성</option><option value="female">여성</option></select></label>
+              <label>길이 <select id="opt-duration"><option value="">자동 (가사에 맞춤)</option><option value="30">30초</option><option value="60">1분</option><option value="90">1분 30초</option><option value="120">2분</option><option value="150">2분 30초</option><option value="180">3분</option><option value="210">3분 30초</option><option value="240">4분</option><option value="300">5분</option></select></label>
+              <label>빠르기(BPM) <input id="opt-bpm" type="number" min="40" max="220" placeholder="자동"></label>
+              <label>조 <select id="opt-key"></select></label>
+              <label>박자 <select id="opt-timesig"><option value="">자동</option><option>4/4</option><option>3/4</option><option>6/8</option><option>2/4</option></select></label>
+              <label>한 번에 만들 곡 수 <select id="opt-count"><option value="1">1곡</option><option value="2" selected>2곡</option><option value="3">3곡</option><option value="4">4곡</option></select></label>
+              <label class="span2">시드 (같은 값이면 같은 결과) <input id="opt-seed" type="number" min="0" placeholder="무작위"></label>
+            </div>
+          </details>
+        </div>
+
+        <div class="field">
+          <input id="title" type="text" class="title-input" placeholder="곡 제목 (선택)">
+        </div>
+        <div class="field row">
+          <span class="muted">저장 위치</span>
+          <select id="workspace"></select>
+        </div>
+      </div>
+
+      <!-- 음성 -->
+      <div class="kind-pane" data-pane="speech" hidden>
+        <div class="field">
+          <div class="field-head"><span>읽을 글</span></div>
+          <textarea id="sp-text" rows="8" placeholder="읽어 줄 글을 적어 주세요."></textarea>
+        </div>
+        <div class="seg" id="sp-mode"><button data-m="design" class="active">목소리 설명</button><button data-m="clone">내 목소리 복제</button></div>
+        <div class="field" id="sp-design">
+          <div class="field-head"><span>어떤 목소리?</span></div>
+          <input id="sp-inst" type="text" placeholder="예: 차분하고 따뜻한 30대 여성 목소리">
+        </div>
+        <div class="field" id="sp-clone" hidden>
+          <div class="field-head"><span>목소리 선택</span></div>
+          <select id="sp-voice"></select>
+          <details class="more"><summary>새 목소리 등록</summary>
+            <div class="grid1">
+              <input id="sp-voice-name" type="text" placeholder="목소리 이름">
+              <input id="sp-voice-file" type="file" accept="audio/*">
+              <textarea id="sp-voice-text" rows="2" placeholder="녹음에서 말한 내용 그대로 (적으면 말투까지 더 비슷해집니다)"></textarea>
+              <button id="sp-voice-add" class="btn ghost">등록</button>
+              <div class="hint">6~20초 길이의 본인 녹음을 올려 주세요. 사용할 권리가 있는 목소리만 등록하세요.</div>
+            </div>
+          </details>
+        </div>
+        <div class="field"><input id="sp-title" type="text" class="title-input" placeholder="제목 (선택)"></div>
+      </div>
+
+      <!-- 효과음 -->
+      <div class="kind-pane" data-pane="sound" hidden>
+        <div class="field">
+          <div class="field-head"><span>어떤 소리?</span></div>
+          <textarea id="sfx-prompt" rows="4" placeholder="예: 창문에 부딪히는 빗소리와 멀리서 들리는 천둥"></textarea>
+        </div>
+        <div class="field">
+          <div class="field-head"><span>길이</span><span id="sfx-dur-label" class="muted">6초</span></div>
+          <input id="sfx-dur" type="range" min="1" max="30" value="6">
+        </div>
+        <div class="field"><input id="sfx-title" type="text" class="title-input" placeholder="제목 (선택)"></div>
+      </div>
+
+      <!-- 오디오 → 악보 -->
+      <div class="kind-pane" data-pane="upload" hidden>
+        <div class="field">
+          <div id="drop" class="drop">
+            <i data-ic="upload"></i>
+            <div><b>오디오 파일을 끌어다 놓거나 눌러서 고르세요</b></div>
+            <div class="hint">WAV, MP3, M4A 등 · 가지고 있는 곡에서 악보를 받아 적습니다</div>
+            <input id="up-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" hidden>
+          </div>
+          <div id="up-name" class="hint"></div>
+        </div>
+        <div class="field">
+          <div class="field-head"><span>가사 (선택)</span></div>
+          <textarea id="up-lyrics" rows="5" placeholder="가사를 알면 적어 주세요. 음표 아래에 정확히 붙습니다. 비우면 들리는 대로 적습니다."></textarea>
+        </div>
+        <div class="grid2">
+          <label>박자 <select id="up-timesig"><option>4/4</option><option>3/4</option><option>6/8</option><option>2/4</option></select></label>
+          <label>빠르기(BPM) <input id="up-bpm" type="number" min="40" max="220" placeholder="자동 감지"></label>
+        </div>
+        <label class="switch"><input type="checkbox" id="up-inst"><span></span>연주곡 (보컬 없음)</label>
+      </div>
+    </div>
+    <div class="create-bottom">
+      <button id="create-btn" class="btn primary"><i data-ic="music"></i><span id="create-label">만들기</span></button>
+      <button id="compose-btn" class="btn line" style="margin-top:8px;width:100%" title="곡을 만들기 전에 악보(멜로디·코드)를 먼저 짓습니다. 악보를 고친 다음 그 악보대로 곡을 만들 수 있습니다."><i data-ic="score"></i><span>악보 먼저 만들기</span></button>
+      <div id="create-msg" class="hint center"></div>
+    </div>
+  </section>
+
+  <!-- 보관함 -->
+  <section id="library">
+    <div class="lib-top">
+      <div class="search"><i data-ic="search"></i><input id="search" type="text" placeholder="검색"></div>
+      <select id="filter"><option value="all">전체</option><option value="song">노래</option><option value="speech">음성</option><option value="sound">효과음</option><option value="upload">올린 오디오</option></select>
+      <select id="sort"><option value="new">최신순</option><option value="old">오래된순</option><option value="title">제목순</option></select>
+    </div>
+    <div id="list" class="list"></div>
+  </section>
+
+  <!-- 악보 화면 -->
+  <section id="score-view" hidden></section>
+
+  <!-- 재생 막대 -->
+  <footer id="player">
+    <div class="pl-info"><div id="pl-cover" class="cover small"></div><div class="pl-text"><div id="pl-title" class="pl-title">재생할 곡을 골라 주세요</div><div id="pl-sub" class="pl-sub"></div></div></div>
+    <div class="pl-center">
+      <div class="pl-buttons">
+        <button id="pl-prev" class="icon-btn" title="이전 곡"><i data-ic="prev"></i></button>
+        <button id="pl-play" class="icon-btn big" title="재생/멈춤"><i data-ic="play"></i></button>
+        <button id="pl-next" class="icon-btn" title="다음 곡"><i data-ic="next"></i></button>
+        <button id="pl-repeat" class="icon-btn" title="반복"><i data-ic="repeat"></i></button>
+      </div>
+      <div class="pl-seek"><span id="pl-cur">0:00</span><input id="pl-range" type="range" min="0" max="1000" value="0"><span id="pl-dur">0:00</span></div>
+    </div>
+    <div class="pl-right">
+      <select id="pl-track" title="들을 소리"><option value="audio.wav">전체</option><option value="vocals.wav">보컬만</option><option value="inst.wav">반주만</option></select>
+      <i data-ic="volume"></i><input id="pl-vol" type="range" min="0" max="100" value="90">
+    </div>
+  </footer>
+</div>
+<div id="menu" class="menu" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<div id="modal" class="modal" hidden></div>
+<audio id="audio" preload="auto"></audio>
+<script src="vendor/abcjs-basic-min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
