@@ -1,4 +1,6 @@
-# 로컬 작곡 스튜디오 (Local Song Studio)
+<img src="docs/logo.png" width="112" alt="송작가 로고">
+
+# 송작가 (Song Jakga)
 
 가사와 스타일을 적으면 **이 맥 안에서** 노래를 만들고, 그 노래의 **악보(멜로디 + 가사 + 코드)** 까지 자동으로 만들어 주는 프로그램입니다. 인터넷 서비스나 크레딧을 쓰지 않습니다.
 
@@ -19,8 +21,8 @@
 
 ## 설치
 
-1. [Releases](../../releases/latest)에서 `LocalSongStudio-<버전>-arm64.dmg`를 받습니다.
-2. DMG를 열고 「로컬 작곡 스튜디오」를 「Applications」 폴더로 끌어다 놓습니다.
+1. [Releases](../../releases/latest)에서 `SongJakga-<버전>-arm64.dmg`를 받습니다.
+2. DMG를 열고 「송작가」를 「Applications」 폴더로 끌어다 놓습니다.
 3. 응용 프로그램 폴더에서 엽니다. 처음 열 때 "확인되지 않은 개발자" 경고가 나오면 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 누릅니다. (애플 개발자 등록 없이 만든 앱이라 나오는 경고입니다)
 4. 브라우저에 화면이 열리고 **처음 준비** 창이 뜹니다.
    - 모델 서버인 [MLX-Serve](https://github.com/ddalcu/mlx-serve)(무료)가 없으면 「MLX-Serve 내려받기」를 눌러 설치하고 한 번 실행합니다.
@@ -38,7 +40,7 @@
 | 디스크 | 빈 공간 20GB 이상 |
 | 선택 | ffmpeg (MP3로 받기, WAV가 아닌 음원 올리기에 필요. `brew install ffmpeg`) |
 
-곡과 모델은 `~/Library/Application Support/LocalSongStudio/`에 저장됩니다.
+곡과 모델은 `~/Library/Application Support/SongJakga/`에 저장됩니다. (예전 이름인 「로컬 작곡 스튜디오」 1.0.0을 쓰던 맥에서는 그때의 `LocalSongStudio` 폴더를 그대로 이어 씁니다)
 
 ## 소스에서 실행
 
@@ -49,13 +51,13 @@ npm install
 npm start          # http://localhost:4170
 ```
 
-또는 `작곡 스튜디오 열기.command`를 더블클릭합니다(더블클릭이 안 되면 터미널에서 `chmod +x "작곡 스튜디오 열기.command"`를 한 번 실행). 이렇게 실행하면 곡과 모델은 프로그램 폴더의 `data/`, `models/`에 저장됩니다.
+또는 `송작가 열기.command`를 더블클릭합니다(더블클릭이 안 되면 터미널에서 `chmod +x "송작가 열기.command"`를 한 번 실행). 이렇게 실행하면 곡과 모델은 프로그램 폴더의 `data/`, `models/`에 저장됩니다.
 
 ## 설치 파일(DMG) 직접 만들기
 
 ```sh
 zsh packaging/build.sh
-# → dist/LocalSongStudio-<버전>-arm64.dmg
+# → dist/SongJakga-<버전>-arm64.dmg
 ```
 
 Xcode 없이 맥 기본 도구(osacompile, codesign, hdiutil)만 씁니다. Node 실행 파일은 nodejs.org 공식 배포본을 받아 검사값을 확인한 뒤 앱에 넣습니다. 앱은 개발자 등록 없이 임시 서명(ad-hoc)만 되어 있습니다.
