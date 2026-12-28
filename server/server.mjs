@@ -1,4 +1,4 @@
-// 로컬 작곡 스튜디오 서버 (추가 설치 없이 Node만으로 동작)
+// 송작가 서버 (추가 설치 없이 Node만으로 동작)
 import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -576,6 +576,6 @@ server.on('error', (e) => {
   throw e;
 });
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`로컬 작곡 스튜디오 실행 중: http://localhost:${PORT}`);
+  console.log(`송작가 실행 중: http://localhost:${PORT}`);
   console.log(`ffmpeg: ${FFMPEG || '없음 (WAV만 사용 가능)'}`);
 });

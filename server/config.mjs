@@ -8,7 +8,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const WEB_DIR = path.join(ROOT, 'web');
 // 저장 위치
 // - 폴더째로 실행할 때(개발용): 프로그램 폴더 안의 data, models
-// - 설치한 앱으로 실행할 때: 앱 밖의 STUDIO_HOME(~/Library/Application Support/LocalSongStudio) 아래 data, models
+// - 설치한 앱으로 실행할 때: 앱 밖의 STUDIO_HOME(~/Library/Application Support/SongJakga) 아래 data, models
 //   그 안의 paths.json에 { "data": "...", "models": "..." }을 적으면 다른 폴더를 쓴다(이미 받아 둔 모델·곡을 그대로 쓸 때)
 export const HOME_DIR = process.env.STUDIO_HOME || null;
 let customPaths = {};
