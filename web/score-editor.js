@@ -1,7 +1,10 @@
 // 악보 보기 · 편집 · 재생 · 내보내기
 import * as core from './score-core.js';
+import { ARR_STYLES, ARR_INSTRUMENTS, defaultInstruments, pickStyle } from './arrange.js';
 
 const DURS = [[1, '16분'], [2, '8분'], [3, '점8분'], [4, '4분'], [6, '점4분'], [8, '2분'], [12, '점2분'], [16, '온']];
+/** 가사·안내 글을 화면에 넣을 때 HTML로 읽히지 않게 한다 */
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const STAGE_HINT = '곡에서 보컬을 분리하고 멜로디, 박자, 코드를 받아 적는 중입니다.';
 
 export function openScoreEditor(root, ctx) {
@@ -87,7 +90,7 @@ export function openScoreEditor(root, ctx) {
         $('.sv-tools').hidden = false;
         render(); renderSide(); syncControls();
       } else showWaiting();
-    } catch (e) { paper.innerHTML = `<div class="sv-wait">악보를 불러오지 못했습니다.<br>${e.message}</div>`; }
+    } catch (e) { paper.innerHTML = `<div class="sv-wait">악보를 불러오지 못했습니다.<br>${esc(e.message)}</div>`; }
   }
   function showWaiting() {
     const s = song();
@@ -95,9 +98,9 @@ export function openScoreEditor(root, ctx) {
     st.score = null;
     if (s.scoreStatus === 'working' || s.scoreStatus === 'queued') {
       const pct = Math.round((s.scoreProgress?.ratio || 0) * 100);
-      paper.innerHTML = `<div class="sv-wait"><div><b style="font-size:16px;color:#222">악보를 만드는 중입니다 · ${pct}%</b><br>${s.scoreProgress?.label || ''}<br><span style="font-size:12px">${STAGE_HINT}</span></div></div>`;
+      paper.innerHTML = `<div class="sv-wait"><div><b style="font-size:16px;color:#222">악보를 만드는 중입니다 · ${pct}%</b><br>${esc(s.scoreProgress?.label || '')}<br><span style="font-size:12px">${STAGE_HINT}</span></div></div>`;
     } else {
-      paper.innerHTML = `<div class="sv-wait"><div>${s.scoreStatus === 'error' ? `악보를 만들지 못했습니다.<br><span style="font-size:12px">${s.scoreError || ''}</span><br>` : '아직 악보가 없습니다.<br>'}<button class="btn ghost" style="margin-top:10px;color:#fff;background:#333" data-a="make">악보 만들기</button></div></div>`;
+      paper.innerHTML = `<div class="sv-wait"><div>${s.scoreStatus === 'error' ? `악보를 만들지 못했습니다.<br><span style="font-size:12px">${esc(s.scoreError || '')}</span><br>` : '아직 악보가 없습니다.<br>'}<button class="btn ghost" style="margin-top:10px;color:#fff;background:#333" data-a="make">악보 만들기</button></div></div>`;
       paper.querySelector('[data-a=make]').onclick = () => ctx.retranscribe({}).catch((e) => toast(e.message, true));
     }
     $('.sv-sub').textContent = '';
@@ -128,9 +131,10 @@ export function openScoreEditor(root, ctx) {
       for (const line of st.visual.lines || []) {
         for (const staff of line.staff || []) for (const voice of staff.voices || []) for (const el of voice) {
           if (el.el_type !== 'note' || el.startChar == null) continue;
-          if (ti < st.tokens.length && el.startChar < st.tokens[ti].start) continue; // 왼손 보표
-          while (ti < st.tokens.length && st.tokens[ti].end <= el.startChar) ti++;
-          if (ti < st.tokens.length && el.startChar >= st.tokens[ti].start && el.startChar < st.tokens[ti].end) st.elByTok[ti] = el.abselem?.elemset || null;
+          const sc = charStart(el.startChar);
+          if (ti < st.tokens.length && sc < st.tokens[ti].start) continue; // 왼손 보표
+          while (ti < st.tokens.length && st.tokens[ti].end <= sc) ti++;
+          if (ti < st.tokens.length && sc >= st.tokens[ti].start && sc < st.tokens[ti].end) st.elByTok[ti] = el.abselem?.elemset || null;
         }
       }
     } catch {}
@@ -142,6 +146,8 @@ export function openScoreEditor(root, ctx) {
     $('.sv-title').textContent = st.score.title || song().title;
   }
 
+  /** 악보 그리기 도구가 알려 주는 글자 위치는 앞의 빈칸을 포함할 때가 있다(코드·구간 표시가 붙은 음표). 빈칸을 건너뛴 실제 시작 위치 */
+  function charStart(pos) { while (st.abc && st.abc[pos] === ' ') pos++; return pos; }
   function tokensOfNote(n) {
     const ni = st.score.notes.indexOf(n);
     return st.tokens.filter((t) => t.ni === ni && !t.rest);
@@ -186,7 +192,7 @@ export function openScoreEditor(root, ctx) {
     renderSide();
   }
   function onClick(abcElem, tuneNumber, classes, analysis, drag, ev) {
-    const pos = abcElem.startChar;
+    const pos = charStart(abcElem.startChar);
     const tok = st.tokens.find((t) => pos >= t.start && pos < t.end);
     if (!tok) return;
     selectToken(tok, ev?.shiftKey);
@@ -222,16 +228,19 @@ export function openScoreEditor(root, ctx) {
   // ───────── 편집 ─────────
   const snapshot = () => JSON.stringify({ ...st.score, sync: undefined });
   function commit(fn, coalesce) {
-    if (!st.score) return;
+    if (!st.score || st.destroyed) return;
     const selInfo = st.sel?.note ? { ni: st.score.notes.indexOf(st.sel.note) } : null;
-    if (!(coalesce && st.lastCoalesce === coalesce)) {
+    const pushed = !(coalesce && st.lastCoalesce === coalesce);
+    const redoBefore = st.redo;
+    if (pushed) {
       st.undo.push({ data: snapshot(), sync: st.score.sync });
       if (st.undo.length > 200) st.undo.shift();
       st.redo = [];
     }
     st.lastCoalesce = coalesce || null;
     const res = fn(st.score);
-    if (res === false) { if (!coalesce) st.undo.pop(); return; }
+    // 아무것도 바뀌지 않았으면(더 옮길 수 없음 등) 되돌리기 기록을 남기지 않는다
+    if (res === false) { if (pushed) { st.undo.pop(); st.redo = redoBefore; st.lastCoalesce = null; } return; }
     core.normalize(st.score);
     if (st.sel?.note && !st.score.notes.includes(st.sel.note)) st.sel = selInfo && st.score.notes[selInfo.ni] ? { note: st.score.notes[selInfo.ni] } : null;
     render(); renderSide(); scheduleSave();
@@ -246,8 +255,8 @@ export function openScoreEditor(root, ctx) {
     st.lastCoalesce = null;
     render(); renderSide(); scheduleSave();
   }
-  function undo() { const e = st.undo.pop(); if (!e) return; st.redo.push({ data: snapshot(), sync: st.score.sync }); restore(e); }
-  function redo() { const e = st.redo.pop(); if (!e) return; st.undo.push({ data: snapshot(), sync: st.score.sync }); restore(e); }
+  function undo() { if (st.destroyed) return; const e = st.undo.pop(); if (!e) return; st.redo.push({ data: snapshot(), sync: st.score.sync }); restore(e); }
+  function redo() { if (st.destroyed) return; const e = st.redo.pop(); if (!e) return; st.undo.push({ data: snapshot(), sync: st.score.sync }); restore(e); }
 
   function targets() {
     if (st.range) return st.score.notes.filter((n) => n.t >= st.range.a && n.t <= st.range.b);
@@ -362,7 +371,7 @@ export function openScoreEditor(root, ctx) {
     commit((s) => {
       if (k < 0 && s.notes.some((n) => n.t + k < 0)) { toast('더 당길 수 없습니다.'); return false; }
       if (s.sync?.beats?.length > 1) {
-        const old = { ...s, sync: s.sync };
+        const old = { ...s, sync: s.sync, swing: null }; // 박 지도는 스윙을 빼고 다시 잰다
         const nb = [];
         for (let i = 0; i < s.sync.beats.length; i++) nb.push(+core.tickToTime(old, i * s.tpb - k).toFixed(4));
         s.sync = { beats: nb };
@@ -381,10 +390,12 @@ export function openScoreEditor(root, ctx) {
         if (s.sync?.beats?.length > 1) {
           const total = (s.sync.beats.length - 1) * s.tpb;
           const nb = [];
-          for (let t = 0; t <= total; t += m.tpb) nb.push(+core.tickToTime(s, t).toFixed(4));
+          const flat = { ...s, swing: null };
+          for (let t = 0; t <= total; t += m.tpb) nb.push(+core.tickToTime(flat, t).toFixed(4));
           s.sync = { beats: nb };
         }
         s.bpm = Math.round((s.bpm * s.tpb) / m.tpb);
+        if (m.tpb !== 4) delete s.swing; // 스윙은 4분음표 박자에서만 쓴다
       }
       s.timeSig = [num, den]; s.tpb = m.tpb; s.beatsPerBar = m.beatsPerBar; s.minBars = 1;
     });
@@ -433,18 +444,19 @@ export function openScoreEditor(root, ctx) {
       <div class="muted" style="margin-bottom:10px">원곡을 다시 분석해 악보를 새로 만듭니다. 지금까지 고친 내용은 새 악보로 바뀝니다.</div>
       <div class="grid2">
         <label>음표 자리 <select data-k="grid"><option value="auto">정박 위주 (기본)</option><option value="16">들리는 그대로 (16분 자리까지 세밀하게)</option><option value="8">8분음표까지만 (가장 단순하게)</option></select></label>
-        <label>박자 <select data-k="timeSig">${['4/4', '3/4', '2/4', '6/8'].map((x) => `<option${x === (s.params?.timeSig || '4/4') ? ' selected' : ''}>${x}</option>`).join('')}</select></label>
+        <label>박자 <select data-k="timeSig"><option value="auto"${s.type === 'upload' && !['4/4', '3/4', '2/4', '6/8'].includes(s.params?.timeSig) ? ' selected' : ''}>자동 (들어 보고 정함)</option>${['4/4', '3/4', '2/4', '6/8'].map((x) => `<option${x === (s.params?.timeSig || '4/4') ? ' selected' : ''}>${x}</option>`).join('')}</select></label>
         <label>빠르기 힌트(BPM) <input data-k="bpm" type="number" min="40" max="220" value="${s.params?.bpm || ''}" placeholder="자동" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px"></label>
         <label>보컬 분리 <select data-k="redo"><option value="">기존 결과 사용 (빠름)</option><option value="1">다시 분리</option></select></label>
+        <label class="span2">스윙·셔플 <select data-k="swing"><option value="">자동 (엇박을 늦게 부르는 곡이면 스윙으로 적음)</option><option value="off">쓰지 않음 (항상 고른 박으로 적음)</option></select></label>
       </div>
       <div style="margin-top:12px" class="muted">가사 (음표 밑에 붙일 글)</div>
-      <textarea data-k="lyrics" rows="7">${(s.lyrics || '').replace(/</g, '&lt;')}</textarea>
+      <textarea data-k="lyrics" rows="7">${(s.lyrics || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</textarea>
       <div class="modal-actions"><button class="btn line" data-a="no">취소</button><button class="btn ghost" data-a="ok">다시 받아 적기</button></div>`, (box, close) => {
       box.querySelector('[data-a=no]').onclick = close;
       box.querySelector('[data-a=ok]').onclick = async () => {
         const v = (k) => box.querySelector(`[data-k=${k}]`).value;
         close();
-        try { await ctx.retranscribe({ grid: v('grid'), timeSig: v('timeSig'), bpm: v('bpm') || null, lyrics: v('lyrics'), redoVocals: !!v('redo') }); showWaiting(); } catch (e) { toast(e.message, true); }
+        try { await ctx.retranscribe({ grid: v('grid'), timeSig: v('timeSig'), bpm: v('bpm') || null, lyrics: v('lyrics'), redoVocals: !!v('redo'), swing: v('swing') || undefined }); showWaiting(); } catch (e) { toast(e.message, true); }
       };
     });
   }
@@ -453,10 +465,13 @@ export function openScoreEditor(root, ctx) {
     if (!st.score || !st.score.notes.length) return toast('악보에 음표가 없습니다.', true);
     const s = song();
     const secs = Math.round(core.tickToTime(st.score, st.score.bars * BT()));
+    const guess = pickStyle(st.score, s.style || '');
+    const styleName = (id) => (ARR_STYLES.find((x) => x.id === id) || {}).name || id;
+    const introDone = !!s.introAdded && !s.hasAudio; // 이 악보에는 이미 전주·후주가 붙어 있다
     ctx.modal(`<h3>이 악보로 곡 만들기</h3>
       <div class="muted" style="margin-bottom:10px;line-height:1.6">악보의 <b>가락·코드·박자·길이(${Math.floor(secs / 60)}분 ${secs % 60}초)</b>를 뼈대로 삼아 곡을 만듭니다. 가사는 악보에 적힌 대로 부릅니다.${s.hasAudio ? '<br>지금 곡은 그대로 두고, 보관함에 <b>새 곡</b>으로 만듭니다.' : ''}</div>
       <div class="muted">스타일</div>
-      <textarea data-k="style" rows="3" placeholder="예: 잔잔한 어쿠스틱 발라드, 따뜻한 여성 보컬, 피아노">${(s.style || '').replace(/</g, '&lt;')}</textarea>
+      <textarea data-k="style" rows="3" placeholder="예: 잔잔한 어쿠스틱 발라드, 따뜻한 여성 보컬, 피아노">${(s.style || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</textarea>
       <div class="grid2" style="margin-top:10px">
         <label>악보를 따르는 정도 <select data-k="follow">
           <option value="free">자유롭게 (가사가 가장 또렷함)</option>
@@ -466,12 +481,77 @@ export function openScoreEditor(root, ctx) {
         <label>만들 곡 수 <select data-k="count"><option value="1">1곡</option><option value="2">2곡 (서로 다른 연주)</option></select></label>
       </div>
       <div class="muted" style="margin-top:8px;font-size:12px;line-height:1.6">자유롭게: 가락은 느슨하게 따릅니다. 악보대로: 반주가 옅어지고 발음이 흐려질 수 있습니다.</div>
+      <div class="arr-box" style="margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:12px">
+        <label class="switch"><input type="checkbox" data-k="arrOn" checked><span></span>악기 더하기 (가락만 있는 악보에 반주 악기를 붙여 풍성하게)</label>
+        <div data-k="arrBody">
+          <div class="grid2">
+            <label>반주 스타일 <select data-k="arrStyle">${ARR_STYLES.map((x) => `<option value="${x.id}">${x.id === 'auto' ? `자동 (${styleName(guess)})` : x.name}</option>`).join('')}</select></label>
+            <label>풍성함 <select data-k="arrFull"><option value="1">간결하게</option><option value="2" selected>보통</option><option value="3">풍성하게</option></select></label>
+          </div>
+          <div class="muted" style="margin-top:10px;font-size:12px;font-weight:600">더할 악기</div>
+          <div data-k="arrInst" style="display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:6px">${ARR_INSTRUMENTS.map((x) => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;cursor:pointer"><input type="checkbox" value="${x.id}">${x.name}</label>`).join('')}</div>
+          <div class="grid2">
+            <label>전주 <select data-k="arrIntro"${introDone ? ' disabled' : ''}><option value="0">없음</option><option value="2">2마디</option><option value="4">4마디</option></select></label>
+            <label>후주 <select data-k="arrOutro"${introDone ? ' disabled' : ''}><option value="0">없음</option><option value="2">2마디</option><option value="4">4마디</option></select></label>
+          </div>
+          ${introDone ? '<div class="muted" style="margin-top:6px;font-size:12px">이 악보에는 전주·후주가 이미 붙어 있습니다.</div>' : ''}
+          <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+            <button class="btn line" data-a="arrPlay" style="width:auto;padding:0 12px;height:32px">▶ 편곡 미리 듣기</button>
+            <button class="btn line" data-a="arrMidi" style="width:auto;padding:0 12px;height:32px" title="가락과 더한 악기를 악기별 트랙으로 나눈 MIDI 파일. 개러지밴드·로직 같은 음악 프로그램에서 고칠 수 있습니다">악기별 MIDI 받기</button>
+            <span class="muted" data-k="arrMsg" style="font-size:12px"></span>
+          </div>
+          <div class="muted" style="margin-top:8px;font-size:12px;line-height:1.6">미리 듣기는 앞 40초를 컴퓨터 악기 소리로 들려줍니다. 실제 곡은 이 편곡을 뼈대로 생성 모델이 진짜 악기 소리로 다시 연주합니다.<br>악기를 더하면 반주가 훨씬 두터워지는 대신 가락을 따르는 정도가 조금 낮아집니다. 가락과 가사를 가장 또렷하게 하려면 끄고 만드세요.</div>
+        </div>
+      </div>
       <div class="muted" style="margin-top:10px;font-size:12px;line-height:1.6">만든 뒤에는 곡이 악보를 얼마나 따랐는지 재서 오른쪽 "연주 검증"에 보여 줍니다. 생성 모델은 악보를 음표 하나하나 그대로 부르지는 못합니다.</div>
       <div class="modal-actions"><button class="btn line" data-a="no">취소</button><button class="btn ghost" data-a="ok">곡 만들기</button></div>`, (box, close) => {
-      box.querySelector('[data-a=no]').onclick = close;
+      const q = (k) => box.querySelector(`[data-k=${k}]`);
+      const v = (k) => q(k).value;
+      const boxes = () => [...q('arrInst').querySelectorAll('input')];
+      // 스타일을 바꾸면 그 스타일에 맞는 악기를 기본으로 고른다(직접 고른 뒤에는 건드리지 않는다)
+      let touched = false;
+      const setDefaults = () => { if (touched) return; const want = defaultInstruments(v('arrStyle') === 'auto' ? pickStyle(st.score, v('style')) : v('arrStyle')); for (const c of boxes()) c.checked = want.includes(c.value); };
+      setDefaults();
+      q('arrStyle').onchange = setDefaults;
+      q('arrInst').onchange = () => { touched = true; };
+      q('arrOn').onchange = () => { q('arrBody').style.display = q('arrOn').checked ? '' : 'none'; stop(); };
+      const arrange = () => (q('arrOn').checked ? { on: true, style: v('arrStyle'), instruments: boxes().filter((c) => c.checked).map((c) => c.value), fullness: +v('arrFull'), intro: introDone ? 0 : +v('arrIntro'), outro: introDone ? 0 : +v('arrOutro') } : { on: false });
+      // 미리 듣기
+      let player = null, url = null;
+      const stop = () => { if (player) { player.pause(); player = null; } if (url) { URL.revokeObjectURL(url); url = null; } const b = box.querySelector('[data-a=arrPlay]'); if (b) b.textContent = '▶ 편곡 미리 듣기'; };
+      const fetchArr = async (format) => {
+        const r = await fetch(`/api/songs/${songId}/arrange`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ score: st.score, style: v('style'), arrange: arrange(), format }) });
+        if (!r.ok) { let msg = '편곡을 만들지 못했습니다.'; try { msg = (await r.json()).error || msg; } catch {} throw new Error(msg); }
+        let info = {}; try { info = JSON.parse(decodeURIComponent(r.headers.get('x-arrange') || '%7B%7D')); } catch {}
+        return { blob: await r.blob(), info };
+      };
+      const names = (ids) => (ids || []).map((id) => (ARR_INSTRUMENTS.find((x) => x.id === id) || {}).name || id).join(', ');
+      box.querySelector('[data-a=arrPlay]').onclick = async (e) => {
+        if (player) return stop();
+        const b = e.currentTarget; b.disabled = true; q('arrMsg').textContent = '편곡을 만드는 중…';
+        try {
+          const { blob, info } = await fetchArr('wav');
+          if (!box.isConnected) return;
+          url = URL.createObjectURL(blob); player = new Audio(url);
+          try { audio.pause(); } catch {}
+          player.onended = stop;
+          await player.play();
+          b.textContent = '■ 멈춤';
+          q('arrMsg').textContent = `${styleName(info.style)} · ${names(info.instruments)}`;
+        } catch (err) { stop(); q('arrMsg').textContent = ''; toast(err.message, true); }
+        finally { b.disabled = false; }
+      };
+      box.querySelector('[data-a=arrMidi]').onclick = async () => {
+        try {
+          const { blob } = await fetchArr('mid');
+          const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${(s.title || '악보').replace(/[\\/:*?"<>|]/g, '_')} (편곡).mid`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+          toast('악기별 MIDI 파일을 받았습니다.');
+        } catch (err) { toast(err.message, true); }
+      };
+      box.querySelector('[data-a=no]').onclick = () => { stop(); close(); };
       box.querySelector('[data-a=ok]').onclick = async () => {
-        const v = (k) => box.querySelector(`[data-k=${k}]`).value;
-        const body = { score: st.score, style: v('style'), follow: v('follow'), count: +v('count') };
+        const body = { score: st.score, style: v('style'), follow: v('follow'), count: +v('count'), arrange: arrange() };
+        stop();
         close();
         try {
           const { songs } = await api(`/api/songs/${songId}/from-score`, { method: 'POST', body });
@@ -480,6 +560,17 @@ export function openScoreEditor(root, ctx) {
         } catch (e) { toast(e.message, true); }
       };
     });
+  }
+  /** 스윙 표시를 끔 → 8분 스윙 → 16분 스윙 → 끔 순서로 바꾼다. 음표는 그대로이고 연주 시간만 달라진다 */
+  function cycleSwing() {
+    const cur = core.swingOf(st.score);
+    commit((s) => {
+      if (!cur) s.swing = { unit: 8, ratio: 0.667 };
+      else if (cur.unit === 8) s.swing = { unit: 16, ratio: 0.64 };
+      else s.swing = null;
+    });
+    const now = core.swingOf(st.score);
+    toast(now ? `${now.unit === 16 ? '16분' : '8분'} 스윙으로 연주합니다. 악보에는 "Swing"으로 표시됩니다.` : '스윙을 껐습니다. 고른 박으로 연주합니다.');
   }
   function toolsMenu(anchor) {
     showMenu(anchor, [
@@ -494,6 +585,7 @@ export function openScoreEditor(root, ctx) {
       { label: '전체 한 옥타브 올리기', run: () => commit((s) => { for (const n of s.notes) n.p += 12; }) },
       { label: '전체 한 옥타브 내리기', run: () => commit((s) => { for (const n of s.notes) n.p -= 12; }) },
       { label: '8분음표 단위로 단순하게', run: simplify },
+      ...(st.score.tpb === 4 ? [{ label: `스윙(엇박을 늦게 연주): ${core.swingOf(st.score) ? (core.swingOf(st.score).unit === 16 ? '16분 스윙' : '8분 스윙') : '끔'} → 바꾸기`, run: cycleSwing }] : []),
       { label: '코드 모두 지우기', run: () => commit((s) => { s.chords = []; }) },
       { label: '마디 4개 더 만들기', run: () => commit((s) => { s.minBars = s.bars + 4; }) },
       '-',
@@ -504,6 +596,7 @@ export function openScoreEditor(root, ctx) {
 
   // ───────── 저장 ─────────
   function scheduleSave() {
+    if (st.destroyed) return;
     st.dirty = true;
     $('.sv-save').textContent = '저장 중…';
     clearTimeout(st.saveTimer);
@@ -563,8 +656,9 @@ export function openScoreEditor(root, ctx) {
   // 재생 위치(초) ↔ 칸
   const withAudio = () => st.useAudio && song().hasAudio;
   const tickSecConst = () => 60 / st.score.bpm / st.score.tpb;
-  const tickToSec = (t) => (withAudio() ? core.tickToTime(st.score, t) : t * tickSecConst());
-  const secToTick = (s) => (withAudio() ? core.timeToTick(st.score, s) : s / tickSecConst());
+  // 스윙 표시가 있으면 엇박을 늦춰 연주한다
+  const tickToSec = (t) => (withAudio() ? core.tickToTime(st.score, t) : core.swingWarp(st.score, t / st.score.tpb) * st.score.tpb * tickSecConst());
+  const secToTick = (s) => (withAudio() ? core.timeToTick(st.score, s) : core.swingUnwarp(st.score, s / tickSecConst() / st.score.tpb) * st.score.tpb);
   let clock = { t0: 0, start: 0 }, sched = { timer: 0, noteI: 0, chordI: 0, beat: 0, lastPos: 0 }, raf = 0;
   const nowSec = () => (withAudio() ? audio.currentTime : audioCtx().currentTime - clock.t0 + clock.start);
   const acTimeFor = (sec) => audioCtx().currentTime + (sec - nowSec());
@@ -615,7 +709,9 @@ export function openScoreEditor(root, ctx) {
     if (!st.score) return;
     const following = st.playing || (withAudio() && !audio.paused && isCurrent());
     if (!following) { if (st.curTok >= 0) setCursor(-1); return; }
-    const tick = secToTick(st.playing ? nowSec() : audio.currentTime);
+    let tick = secToTick(st.playing ? nowSec() : audio.currentTime);
+    // 재생을 막 시작한 순간에는 시계가 시작 자리보다 살짝 앞서 있어, 바로 앞 음표가 잠깐 표시되곤 했다
+    if (st.startHold && performance.now() < st.startHold.until) tick = Math.max(tick, st.startHold.tick);
     let i = st.curTok >= 0 && st.tokens[st.curTok] && st.tokens[st.curTok].t <= tick ? st.curTok : 0;
     while (i + 1 < st.tokens.length && st.tokens[i + 1].t <= tick) i++;
     if (st.tokens[i] && tick >= st.tokens[i].t - 0.5) setCursor(i);
@@ -634,6 +730,7 @@ export function openScoreEditor(root, ctx) {
     if (!st.score) return;
     audioCtx();
     const tick = fromTick ?? selTick() ?? 0;
+    st.startHold = { tick, until: performance.now() + 300 };
     if (withAudio()) {
       if (!isCurrent()) ctx.loadSong({ autoplay: false });
       const sec = Math.max(0, core.tickToTime(st.score, tick) - 0.02);
@@ -659,6 +756,7 @@ export function openScoreEditor(root, ctx) {
     syncControls();
   }
   function seekToTick(t) {
+    st.startHold = { tick: t, until: performance.now() + 300 };
     if (withAudio()) { try { audio.currentTime = Math.max(0, core.tickToTime(st.score, t) - 0.02); } catch {} }
     else { clock = { t0: audioCtx().currentTime + 0.03, start: t * tickSecConst() }; }
     silence(); resetSchedule(nowSec());
@@ -733,7 +831,7 @@ export function openScoreEditor(root, ctx) {
     return `<div class="block"><h4>${info.fromScore ? '곡이 악보를 따른 정도' : '연주 검증'}</h4>${info.fromScore ? '<div class="muted" style="margin-bottom:4px">이 곡은 악보를 먼저 만들고 그 악보대로 만든 곡입니다.</div>' : ''}${body}
       <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
         <button class="tb" data-a="verify" ${st.verifying ? 'disabled' : ''}>지금 악보로 검증</button>
-        ${v && v.hasWav ? `<a class="tb" style="text-decoration:none" href="/media/${songId}/verify.wav?v=${encodeURIComponent(v.at)}" target="_blank" title="이어폰으로 들으면 왼쪽은 원곡, 오른쪽은 악보 연주입니다">비교해서 듣기</a>` : ''}
+        ${v && v.hasWav ? `<a class="tb" style="text-decoration:none" href="/media/${encodeURIComponent(songId)}/verify.wav?v=${encodeURIComponent(v.at)}" target="_blank" title="이어폰으로 들으면 왼쪽은 원곡, 오른쪽은 악보 연주입니다">비교해서 듣기</a>` : ''}
       </div></div>`;
   }
   async function runVerify() {
@@ -751,7 +849,7 @@ export function openScoreEditor(root, ctx) {
     const s = song(), info = s.scoreInfo || {};
     let selHtml = '<span class="muted">음표나 쉼표를 눌러 고르세요.</span>';
     if (st.range) selHtml = `<b>여러 음표 선택</b><br>${posLabel(st.range.a)} ~ ${posLabel(st.range.b)} · ${targets().length}개`;
-    else if (st.sel?.note) { const n = st.sel.note; selHtml = `<b>${core.noteName(n.p, st.score.key)}</b> · ${durLabel(n.d)}<br>${posLabel(n.t)}${n.l ? `<br>가사: ${n.l}${n.h ? '-' : ''}` : ''}`; }
+    else if (st.sel?.note) { const n = st.sel.note; selHtml = `<b>${core.noteName(n.p, st.score.key)}</b> · ${durLabel(n.d)}<br>${posLabel(n.t)}${n.l ? `<br>가사: ${esc(n.l)}${n.h ? '-' : ''}` : ''}`; }
     else if (st.sel?.rest) selHtml = `<b>쉼표</b> · ${durLabel(st.sel.rest.d)}<br>${posLabel(st.sel.rest.t)}<br><span class="muted">↑ 또는 A~G 키로 음표를 넣습니다.</span>`;
     side.innerHTML = `
       <div class="notice">${!s.hasAudio ? '가사에서 지은 악보입니다. <b>재생</b>으로 들어 보고 음표·코드를 고친 다음, 위의 <b>이 악보로 곡 만들기</b>를 눌러 주세요.' : s.fromScore ? '이 악보대로 만든 곡입니다. <b>원곡</b>과 <b>멜로디</b>를 함께 틀면 곡이 악보를 따랐는지 들을 수 있습니다. 악보를 고쳐 다시 곡을 만들 수도 있습니다.' : '자동으로 받아 적은 악보는 완벽하지 않습니다. <b>원곡</b>과 <b>멜로디</b>를 함께 틀어 듣고, 틀린 음표를 눌러 고쳐 주세요.'}</div>
@@ -766,9 +864,9 @@ export function openScoreEditor(root, ctx) {
         <kbd>L</kbd> 가사 입력 · <kbd>K</kbd> 코드 입력<br>
         <kbd>Space</kbd> 재생/멈춤 · <kbd>⌘Z</kbd> 되돌리기
       </div></div>
-      ${info.bpmMeasured ? `<div class="block"><h4>분석 결과</h4><div class="muted" style="line-height:1.7">실제 빠르기 ${info.bpmMeasured} BPM${info.bpmRequested ? ` (요청 ${info.bpmRequested})` : ''}<br>${info.source === 'vocal' ? '보컬 선율을 받아 적음' : '악기 선율을 받아 적음 (연주곡)'}${info.pitchMatch ? `<br>악보와 노래 음높이 일치 ${Math.round(info.pitchMatch * 100)}%` : ''}${info.lyricMatch ? `<br>가사와 노래 일치도 ${Math.round(info.lyricMatch * 100)}%` : ''}${info.lyricsNote ? `<br>${info.lyricsNote}` : ''}</div></div>` : ''}
+      ${info.bpmMeasured ? `<div class="block"><h4>분석 결과</h4><div class="muted" style="line-height:1.7">실제 빠르기 ${info.bpmMeasured} BPM${info.bpmRequested ? ` (요청 ${info.bpmRequested})` : ''}<br>${info.source === 'vocal' ? '보컬 선율을 받아 적음' : '악기 선율을 받아 적음 (연주곡)'}${info.pitchMatch ? `<br>악보와 노래 음높이 일치 ${Math.round(info.pitchMatch * 100)}%` : ''}${info.lyricMatch ? `<br>가사와 노래 일치도 ${Math.round(info.lyricMatch * 100)}%` : ''}${info.lyricsNote ? `<br>${esc(info.lyricsNote)}` : ''}</div></div>` : ''}
       ${verifyHtml(s, info)}
-      ${s.lyrics ? `<div class="block"><h4>가사</h4><pre>${s.lyrics.replace(/</g, '&lt;')}</pre></div>` : ''}`;
+      ${s.lyrics ? `<div class="block"><h4>가사</h4><pre>${s.lyrics.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre></div>` : ''}`;
   }
   function syncControls() {
     if (!st.score) return;
@@ -794,7 +892,11 @@ export function openScoreEditor(root, ctx) {
   }
 
   // ───────── 입력 연결 ─────────
+  // 악보 화면(root)은 곡을 바꿔 열 때마다 다시 쓰는 자리다. 닫을 때 이 연결을 끊지 않으면
+  // 닫은 편집기가 남아 단추 클릭에 계속 반응해, 지금 열려 있지 않은 곡의 악보까지 고쳐 저장한다.
+  const live = new AbortController();
   root.addEventListener('click', (e) => {
+    if (st.destroyed) return;
     const b = e.target.closest('[data-a], [data-d], [data-t]');
     if (!b || b.disabled) return;
     if (b.dataset.d) return setDuration(+b.dataset.d);
@@ -821,7 +923,7 @@ export function openScoreEditor(root, ctx) {
     if (a === 'trup') return transposeAll(1);
     if (a === 'trdown') return transposeAll(-1);
     if (a === 'tools') return toolsMenu(b);
-  });
+  }, { signal: live.signal });
   fLyric.addEventListener('input', () => setLyric(fLyric.value));
   fLyric.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
@@ -889,8 +991,10 @@ export function openScoreEditor(root, ctx) {
       else if (s.scoreStatus === 'working' && before?.scoreStatus !== 'working' && before?.scoreStatus !== 'queued') { stop(); showWaiting(); }
     },
     destroy() {
+      if (st.dirty) saveNow(); // 아직 저장하지 못한 고침은 닫기 전에 보낸다
       st.destroyed = true;
-      if (st.dirty) saveNow();
+      live.abort();
+      clearTimeout(st.saveTimer);
       st.playing = false;
       clearInterval(sched.timer); cancelAnimationFrame(raf); silence();
       document.removeEventListener('keydown', onKey);

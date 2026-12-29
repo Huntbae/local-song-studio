@@ -93,6 +93,90 @@ export function normalize(score) {
   return score;
 }
 
+/** 한 악보가 가질 수 있는 가장 긴 길이(마디)와 음표 수. 이보다 큰 값은 잘못 들어온 것으로 본다 */
+export const MAX_BARS = 2000;
+export const MAX_NOTES = 20000;
+const CLEFS = ['treble', 'treble-8', 'treble+8', 'bass'];
+/** 깨진 글자(짝을 잃은 대리 문자, 쓸 수 없는 부호)를 뺀다. MusicXML 같은 파일이 깨지지 않도록 */
+function wellFormed(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) { const d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d <= 0xdfff) { out += s[i] + s[i + 1]; i++; } continue; }
+    if ((c >= 0xdc00 && c <= 0xdfff) || c === 0xfffe || c === 0xffff) continue;
+    out += s[i];
+  }
+  return out;
+}
+const cleanText = (v, max) => (typeof v === 'string' || typeof v === 'number' ? wellFormed(String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max)).trim() : '');
+
+/**
+ * 밖에서 들어온 악보(저장된 파일, 화면에서 보낸 것)를 믿을 수 있는 모양으로 고친다.
+ * 빠지거나 잘못된 값은 base(지금 저장된 악보)의 값, 그것도 없으면 기본값으로 채운다. 새 객체를 돌려준다.
+ */
+export function sanitize(input, base = null) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const b = base && typeof base === 'object' && !Array.isArray(base) ? base : {};
+  const first = (test, ...vals) => vals.find((v) => { try { return test(v); } catch { return false; } });
+  const out = { v: 1 };
+  const okKey = (k) => k && typeof k === 'object' && Number.isFinite(k.tonic);
+  const k = first(okKey, src.key, b.key) || { tonic: 0, mode: 'major' };
+  out.key = { tonic: mod(Math.round(k.tonic), 12), mode: k.mode === 'minor' ? 'minor' : 'major' };
+  out.key.name = keyInfo(out.key).name;
+  const okTs = (t) => Array.isArray(t) && t.length === 2 && Number.isInteger(t[0]) && t[0] >= 1 && t[0] <= 16 && [1, 2, 4, 8, 16].includes(t[1]);
+  const ts = first(okTs, src.timeSig, b.timeSig) || [4, 4];
+  out.timeSig = [ts[0], ts[1]];
+  const meter = meterOf(ts[0], ts[1]);
+  out.tpb = meter.tpb; out.beatsPerBar = meter.beatsPerBar;
+  const okBpm = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 20 && v <= 300;
+  out.bpm = Math.round((first(okBpm, src.bpm, b.bpm) ?? 100) * 10) / 10;
+  out.grid = first((v) => Number.isInteger(v) && v >= 1 && v <= 8, src.grid, b.grid) ?? 1;
+  out.clef = first((v) => CLEFS.includes(v), src.clef, b.clef) || 'treble';
+  out.layout = first((v) => v === 'piano' || v === 'lead', src.layout, b.layout) || 'piano';
+  const title = cleanText(src.title ?? b.title, 200);
+  if (title) out.title = title;
+  if (src.showLyrics === false) out.showLyrics = false; // 편집기의 "가사 표시" 끔 상태
+  const BT = out.beatsPerBar * out.tpb, MAXT = MAX_BARS * BT;
+  const int = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null);
+  const notes = [];
+  for (const n of Array.isArray(src.notes) ? src.notes : []) {
+    if (!n || typeof n !== 'object' || notes.length >= MAX_NOTES) continue;
+    const t = int(n.t), d = int(n.d), p = int(n.p);
+    if (t === null || d === null || p === null || t < 0 || t >= MAXT || d < 1) continue;
+    const o = { t, d: Math.min(d, MAXT - t), p: Math.max(12, Math.min(120, p)) };
+    const l = typeof n.l === 'string' ? cleanText(n.l, 40) : '';
+    if (l) { o.l = l; if (n.h === true) o.h = true; }
+    notes.push(o);
+  }
+  out.notes = notes;
+  out.chords = [];
+  for (const c of Array.isArray(src.chords) ? src.chords : []) {
+    if (!c || typeof c !== 'object' || out.chords.length >= MAX_NOTES) continue;
+    const t = int(c.t), s = typeof c.s === 'string' ? cleanText(c.s, 24) : '';
+    if (t === null || t < 0 || t >= MAXT || !s) continue;
+    out.chords.push({ t, s });
+  }
+  out.sections = [];
+  for (const c of Array.isArray(src.sections) ? src.sections : []) {
+    if (!c || typeof c !== 'object' || out.sections.length >= 500) continue;
+    const t = int(c.t), name = typeof c.name === 'string' ? cleanText(c.name, 40) : '';
+    if (t === null || t < 0 || t >= MAXT || !name) continue;
+    out.sections.push({ t, name });
+  }
+  const mb = first((v) => Number.isInteger(v) && v >= 1, src.minBars, b.minBars);
+  if (mb) out.minBars = Math.min(mb, MAX_BARS);
+  const sync = src.sync && typeof src.sync === 'object' && Array.isArray(src.sync.beats) ? src.sync : null;
+  // 박 지도(원곡의 박 시각)는 둘 이상이고 시간이 앞으로만 가야 쓸 수 있다
+  if (sync && sync.beats.length >= 2 && sync.beats.length <= 100000 && sync.beats.every((x, i, a) => typeof x === 'number' && Number.isFinite(x) && (i === 0 || x > a[i - 1]))) out.sync = { beats: sync.beats.slice() };
+  // 스윙 표시(4분음표 박자에서만 뜻이 있다)
+  const sw = first((v) => v && typeof v === 'object' && (v.unit === 8 || v.unit === 16) && typeof v.ratio === 'number' && v.ratio > 0.5 && v.ratio <= 0.8, src.swing, src.swing === null ? null : b.swing);
+  if (sw && out.tpb === 4) out.swing = { unit: sw.unit, ratio: Math.round(sw.ratio * 1000) / 1000 };
+  normalize(out);
+  out.bars = Math.min(out.bars, MAX_BARS);
+  out.sections = out.sections.filter((c) => c.t < out.bars * BT); // 악보 끝을 넘는 구간 표시는 보이지 않으므로 뺀다
+  return out;
+}
+
 // ───────── 가사 음절 나누기 ─────────
 const isHangul = (ch) => ch >= '\uAC00' && ch <= '\uD7A3';
 const isCJK = (ch) => /[\u3040-\u30ff\u3400-\u9fff]/.test(ch);
@@ -304,7 +388,7 @@ export function toAbc(score, opts = {}) {
   if (opts.subtitle) abc += `T:${abcText(opts.subtitle)}\n`;
   abc += `M:${score.timeSig[0]}/${score.timeSig[1]}\n`;
   abc += 'L:1/16\n';
-  if (opts.showTempo !== false) abc += `Q:${beatUnit}=${score.bpm}\n`;
+  if (opts.showTempo !== false) abc += `Q:${swingOf(score) ? (swingOf(score).unit === 16 ? '"Swing 16" ' : '"Swing" ') : ''}${beatUnit}=${score.bpm}\n`;
   // 마디 번호는 줄 첫머리에만 (표준 악보 방식)
   if (opts.barNumbers !== false) abc += '%%measurenb 0\n';
   if (piano) {
@@ -396,9 +480,9 @@ const CHORD_KINDS = [
   [/^(maj7|M7|Δ7?)/, 'major-seventh', [0, 4, 7, 11]], [/^(m7b5|ø)/, 'half-diminished', [0, 3, 6, 10]], [/^(mMaj7|mM7)/, 'major-minor', [0, 3, 7, 11]],
   [/^(m9)/, 'minor-ninth', [0, 3, 7, 10, 14]], [/^(m7|min7|-7)/, 'minor-seventh', [0, 3, 7, 10]], [/^(m6)/, 'minor-sixth', [0, 3, 7, 9]],
   [/^(dim7|°7)/, 'diminished-seventh', [0, 3, 6, 9]], [/^(dim|°)/, 'diminished', [0, 3, 6]], [/^(aug|\+)/, 'augmented', [0, 4, 8]],
-  [/^(sus4|sus)/, 'suspended-fourth', [0, 5, 7]], [/^(sus2)/, 'suspended-second', [0, 2, 7]], [/^(maj9|M9)/, 'major-ninth', [0, 4, 7, 11, 14]],
+  [/^(sus2)/, 'suspended-second', [0, 2, 7]], [/^(sus4|sus)/, 'suspended-fourth', [0, 5, 7]], [/^(maj9|M9)/, 'major-ninth', [0, 4, 7, 11, 14]],
   [/^(add9)/, 'major', [0, 4, 7, 14]], [/^(9)/, 'dominant-ninth', [0, 4, 7, 10, 14]], [/^(7)/, 'dominant', [0, 4, 7, 10]], [/^(6)/, 'major-sixth', [0, 4, 7, 9]],
-  [/^(m|min|-)/, 'minor', [0, 3, 7]], [/^(maj|M)?/, 'major', [0, 4, 7]],
+  [/^(min|m(?!aj)|-)/, 'minor', [0, 3, 7]], [/^(maj|M)?/, 'major', [0, 4, 7]],
 ];
 export function parseChord(sym) {
   const m = /^\s*([A-Ga-g])([#b♯♭]?)(.*?)(?:\/([A-Ga-g])([#b♯♭]?))?\s*$/.exec(sym || '');
@@ -416,7 +500,7 @@ export function transposeChord(sym, semis, key) {
   const c = parseChord(sym);
   if (!c) return sym;
   const ki = keyInfo(key);
-  const nm = (pc) => { const s = spell(60 + pc, ki, key); return s.letter + accText(s.alter); };
+  const nm = (pc) => { const s = spell(60 + pc, ki); return s.letter + accText(s.alter); }; // 조 정보(key)를 넘기지 않아 겹올림표(F## 등)가 나오지 않는다
   return nm(mod(c.root + semis, 12)) + c.text + (c.bass !== undefined ? '/' + nm(mod(c.bass + semis, 12)) : '');
 }
 
@@ -452,6 +536,7 @@ export function toMusicXML(score, opts = {}) {
       if (piano) x += '<clef number="2"><sign>F</sign><line>4</line></clef>';
       x += '</attributes>\n';
       x += `      <direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit>${isCompound(score) ? '<beat-unit-dot/>' : ''}<per-minute>${score.bpm}</per-minute></metronome></direction-type><sound tempo="${Math.round(score.bpm * beatQ)}"/></direction>\n`;
+      if (swingOf(score)) x += `      <direction placement="above"><direction-type><words font-style="italic">${swingOf(score).unit === 16 ? 'Swing 16' : 'Swing'}</words></direction-type></direction>\n`;
     }
     for (const tok of bar.tokens) {
       if (tok.section) x += `      <direction placement="above"><direction-type><rehearsal>${esc(tok.section)}</rehearsal></direction-type></direction>\n`;
@@ -548,9 +633,10 @@ export function toMidi(score, { withChords = true } = {}) {
     { t: 0, o: 0, b: [0xff, 0x58, 4, score.timeSig[0], Math.round(Math.log2(score.timeSig[1])), 24, 8] },
   ];
   const mel = [{ t: 0, o: 0, b: [0xc0, 0] }];
+  const at = swingOf(score) ? (k) => Math.round(swingWarp(score, k / score.tpb) * score.tpb * T) : (k) => k * T; // 스윙이면 엇박을 늦춘다
   for (const n of score.notes) {
-    mel.push({ t: n.t * T, o: 2, b: [0x90, n.p, 96] });
-    mel.push({ t: (n.t + n.d) * T, o: 1, b: [0x80, n.p, 0] });
+    mel.push({ t: at(n.t), o: 2, b: [0x90, n.p, 96] });
+    mel.push({ t: at(n.t + n.d), o: 1, b: [0x80, n.p, 0] });
   }
   const tracks = [track(meta), track(mel)];
   if (withChords && score.chords && score.chords.length) {
@@ -559,8 +645,8 @@ export function toMidi(score, { withChords = true } = {}) {
     score.chords.forEach((c, i) => {
       const stop = i + 1 < score.chords.length ? score.chords[i + 1].t : end;
       for (const p of chordPitches(c.s)) {
-        ch.push({ t: c.t * T, o: 2, b: [0x91, p, 64] });
-        ch.push({ t: stop * T, o: 1, b: [0x81, p, 0] });
+        ch.push({ t: at(c.t), o: 2, b: [0x91, p, 64] });
+        ch.push({ t: at(stop), o: 1, b: [0x81, p, 0] });
       }
     });
     tracks.push(track(ch));
@@ -571,9 +657,31 @@ export function toMidi(score, { withChords = true } = {}) {
 
 // ───────── 시간 동기화 ─────────
 /** 칸 위치 → 원곡 시간(초). sync가 없으면 일정한 빠르기로 계산 */
+/**
+ * 스윙: 악보에는 고른 8분(또는 16분)음표로 적고, 연주할 때 엇박을 늦게 친다.
+ * score.swing = { unit: 8 | 16, ratio }  ratio = 한 쌍 가운데 앞 음이 차지하는 비율(0.5 = 고르게, 0.667 = 셋잇단 느낌)
+ * 박 위치(박 단위 소수)를 실제 연주 위치로 바꾼다.
+ */
+export function swingOf(score) {
+  const sw = score && score.swing;
+  if (!sw || score.tpb !== 4 || !(sw.ratio > 0.5) || !(sw.ratio <= 0.8)) return null;
+  return { unit: sw.unit === 16 ? 16 : 8, ratio: sw.ratio };
+}
+export function swingWarp(score, pos) {
+  const sw = swingOf(score);
+  if (!sw) return pos;
+  const u = sw.unit === 16 ? 0.5 : 1, q = pos / u, i = Math.floor(q), f = q - i, r = sw.ratio;
+  return (i + (f < 0.5 ? f * 2 * r : r + (f - 0.5) * 2 * (1 - r))) * u;
+}
+export function swingUnwarp(score, pos) {
+  const sw = swingOf(score);
+  if (!sw) return pos;
+  const u = sw.unit === 16 ? 0.5 : 1, q = pos / u, i = Math.floor(q), g = q - i, r = sw.ratio;
+  return (i + (g < r ? g / (2 * r) : 0.5 + (g - r) / (2 * (1 - r)))) * u;
+}
 export function tickToTime(score, tick) {
   const beats = score.sync && score.sync.beats;
-  const pos = tick / score.tpb;
+  const pos = swingWarp(score, tick / score.tpb);
   if (!beats || beats.length < 2) return (pos * 60) / score.bpm;
   const i = Math.floor(pos);
   if (i < 0) return beats[0] + pos * (beats[1] - beats[0]);
@@ -582,12 +690,13 @@ export function tickToTime(score, tick) {
 }
 export function timeToTick(score, time) {
   const beats = score.sync && score.sync.beats;
-  if (!beats || beats.length < 2) return (time * score.bpm * score.tpb) / 60;
+  const un = (pos) => swingUnwarp(score, pos) * score.tpb;
+  if (!beats || beats.length < 2) return un((time * score.bpm) / 60);
   let lo = 0, hi = beats.length - 1;
-  if (time <= beats[0]) return ((time - beats[0]) / (beats[1] - beats[0])) * score.tpb;
-  if (time >= beats[hi]) return (hi + (time - beats[hi]) / (beats[hi] - beats[hi - 1])) * score.tpb;
+  if (time <= beats[0]) return un((time - beats[0]) / (beats[1] - beats[0]));
+  if (time >= beats[hi]) return un(hi + (time - beats[hi]) / (beats[hi] - beats[hi - 1]));
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (beats[m] <= time) lo = m; else hi = m; }
-  return (lo + (time - beats[lo]) / (beats[hi] - beats[lo])) * score.tpb;
+  return un(lo + (time - beats[lo]) / (beats[hi] - beats[lo]));
 }
 
 /** 조옮김 (음표와 코드 모두) */

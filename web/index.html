@@ -124,7 +124,7 @@
         </div>
         <div class="field" id="sp-clone" hidden>
           <div class="field-head"><span>목소리 선택</span></div>
-          <select id="sp-voice"></select>
+          <div class="row" style="gap:6px"><select id="sp-voice" style="flex:1;min-width:0"></select><button id="sp-voice-del" class="btn ghost" title="고른 목소리를 지웁니다" hidden>지우기</button></div>
           <details class="more"><summary>새 목소리 등록</summary>
             <div class="grid1">
               <input id="sp-voice-name" type="text" placeholder="목소리 이름">
@@ -167,7 +167,7 @@
           <textarea id="up-lyrics" rows="5" placeholder="가사를 알면 적어 주세요. 음표 아래에 정확히 붙습니다. 비우면 들리는 대로 적습니다."></textarea>
         </div>
         <div class="grid2">
-          <label>박자 <select id="up-timesig"><option>4/4</option><option>3/4</option><option>6/8</option><option>2/4</option></select></label>
+          <label>박자 <select id="up-timesig"><option value="auto">자동 (들어 보고 정함)</option><option>4/4</option><option>3/4</option><option>6/8</option><option>2/4</option></select></label>
           <label>빠르기(BPM) <input id="up-bpm" type="number" min="40" max="220" placeholder="자동 감지"></label>
         </div>
         <label class="switch"><input type="checkbox" id="up-inst"><span></span>연주곡 (보컬 없음)</label>

@@ -37,7 +37,7 @@ function html(s) {
       남은 디스크 ${s.disk.free === null ? '확인 못 함' : gb(s.disk.free)}${low ? ' <span class="su-err">(받을 용량보다 모자랍니다)</span>' : ''} · MP3 변환(ffmpeg) ${s.ffmpeg ? '사용 가능' : '없음 (WAV로는 받을 수 있습니다)'}</div>
     <div class="modal-actions">
       ${s.busy ? '<button class="btn line" data-a="cancel">받기 멈춤</button>' : ''}
-      ${needL.length + needR.length && !s.busy ? `<button class="btn ghost" data-a="all"${needR.length && !m.running && !needL.length ? ' disabled' : ''}>필수 항목 모두 받기 (${gb(s.disk.needLocal + (m.running ? s.disk.needRemote : 0))})</button>` : ''}
+      ${needL.length + needR.length && !s.busy ? `<button class="btn ghost" data-a="all"${needR.length && !m.running && !needL.length ? ' disabled' : ''}>필수 항목 모두 받기${s.disk.needLocal + (m.running ? s.disk.needRemote : 0) > 0 ? ` (${gb(s.disk.needLocal + (m.running ? s.disk.needRemote : 0))})` : ''}</button>` : ''}
       <button class="btn line" data-a="close">닫기</button>
     </div>`;
 }

@@ -49,11 +49,14 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 export const fmtTime = (t) => { if (!Number.isFinite(t)) return '0:00'; const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, '0')}`; };
 
+const OFFLINE_MSG = '송작가와 연결이 끊겼습니다. 송작가 앱이 켜져 있는지 확인해 주세요.';
 export async function api(path, { method = 'GET', body, raw } = {}) {
   const opt = { method, headers: {} };
   if (raw) opt.body = raw;
   else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers['content-type'] = 'application/json'; }
-  const res = await fetch(path, opt);
+  let res;
+  // 앱(송작가)이 꺼져 있으면 브라우저가 영문 오류("Failed to fetch")를 낸다. 알아들을 수 있는 말로 바꾼다.
+  try { res = await fetch(path, opt); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error(OFFLINE_MSG); }
   let json = null;
   try { json = await res.json(); } catch {}
   if (!res.ok) throw new Error(json?.error || `요청 실패 (${res.status})`);
@@ -198,9 +201,13 @@ function songRowHTML(s) {
     </div>`;
 }
 
+// 줄마다 마지막으로 그린 내용. 진행 표시만 바뀌었을 때 줄 전체를 갈아 끼우지 않으려고 기억해 둔다.
+const rowHtml = new Map();
+const progressless = (h) => h.replace(/<div class="prog-label"[^>]*>[^<]*<\/div>/g, '<P>').replace(/(<div class="bar[^"]*"><div(?: class="[^"]*")? style="width:)[\d.]+(%")/g, '$1X$2');
 function renderList() {
   const list = $('#list');
   const arr = visibleSongs();
+  rowHtml.clear();
   if (!arr.length) {
     const msg = state.view === 'trash' ? '<b>휴지통이 비어 있습니다</b>' : state.songs.size ? '<b>조건에 맞는 곡이 없습니다</b>' : '<b>아직 만든 곡이 없습니다</b><br>왼쪽에서 가사와 스타일을 적고 <b>만들기</b>를 눌러 보세요.<br>곡이 만들어지면 악보도 함께 만들어집니다.';
     list.innerHTML = `<div class="empty">${msg}</div>`;
@@ -211,17 +218,33 @@ function renderList() {
   for (const s of arr) {
     const d = dayLabel(s.createdAt);
     if (grouped && d !== last) { html += `<div class="day">${d}</div>`; last = d; }
-    html += `<div class="song${state.currentId === s.id ? ' current' : ''}${state.currentId === s.id && !$('#audio').paused ? ' playing' : ''}" data-id="${s.id}">${songRowHTML(s)}</div>`;
+    const inner = songRowHTML(s);
+    rowHtml.set(s.id, inner);
+    html += `<div class="song${state.currentId === s.id ? ' current' : ''}${state.currentId === s.id && !$('#audio').paused ? ' playing' : ''}" data-id="${s.id}">${inner}</div>`;
   }
   list.innerHTML = html;
 }
 function updateRow(s) {
   const row = $(`.song[data-id="${s.id}"]`);
   const shouldShow = visibleSongs().some((x) => x.id === s.id);
+  if (!row && !shouldShow) return; // 지금 보는 목록에 없는 곡(다른 작업공간·검색 결과 밖)은 건드릴 것이 없다
   if (!row || !shouldShow) return renderList();
-  row.innerHTML = songRowHTML(s);
   row.classList.toggle('current', state.currentId === s.id);
   row.classList.toggle('playing', state.currentId === s.id && !$('#audio').paused);
+  const html = songRowHTML(s), prev = rowHtml.get(s.id);
+  if (prev === html) return;
+  rowHtml.set(s.id, html);
+  // 만드는 동안에는 진행 표시가 1초에도 몇 번씩 바뀐다. 그때마다 줄을 통째로 갈아 끼우면
+  // 누르는 도중에 단추가 바뀌어 「취소」·「좋아요」·「더보기」가 눌리지 않곤 했다. 글자와 막대만 고친다.
+  if (prev && progressless(prev) === progressless(html)) {
+    const tmp = document.createElement('div'); tmp.innerHTML = html;
+    const a = row.querySelectorAll('.prog-label, .bar > div'), b = tmp.querySelectorAll('.prog-label, .bar > div');
+    if (a.length === b.length) {
+      a.forEach((el, i) => { if (el.classList.contains('prog-label')) { if (el.textContent !== b[i].textContent) el.textContent = b[i].textContent; } else el.style.width = b[i].style.width; });
+      return;
+    }
+  }
+  row.innerHTML = html;
 }
 function renderWorkspaces() {
   const counts = {};
@@ -499,7 +522,8 @@ let lyricAbort = null;
 async function writeLyrics({ prompt, language, mode, onDraft }) {
   lyricAbort?.abort();
   lyricAbort = new AbortController();
-  const res = await fetch('/api/lyrics', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: lyricAbort.signal, body: JSON.stringify({ prompt, language, mode, current: mode === 'rewrite' ? $('#lyrics').value : undefined, style: $('#style').value.trim() || undefined }) });
+  let res;
+  try { res = await fetch('/api/lyrics', { method: 'POST', headers: { 'content-type': 'application/json' }, signal: lyricAbort.signal, body: JSON.stringify({ prompt, language, mode, current: mode === 'rewrite' ? $('#lyrics').value : undefined, style: $('#style').value.trim() || undefined }) }); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error(OFFLINE_MSG); }
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || '가사 쓰기에 실패했습니다');
   const reader = res.body.getReader();
   const dec = new TextDecoder();
@@ -548,17 +572,30 @@ $('#up-file').onchange = (e) => { uploadFile = e.target.files[0] || null; $('#up
 drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) { uploadFile = f; $('#up-name').textContent = `선택한 파일: ${f.name} (${(f.size / 1048576).toFixed(1)}MB)`; refreshCreate(); } });
 
 async function loadVoices() {
-  try { const { voices } = await api('/api/voices'); $('#sp-voice').innerHTML = voices.map((v) => `<option>${esc(v)}</option>`).join(''); } catch {}
+  try { const { voices } = await api('/api/voices'); $('#sp-voice').innerHTML = voices.map((v) => `<option>${esc(v)}</option>`).join(''); $('#sp-voice-del').hidden = !voices.length; } catch {}
   refreshCreate();
 }
+$('#sp-voice-del').onclick = async () => {
+  const name = $('#sp-voice').value;
+  if (!name || !(await confirmBox('목소리를 지울까요?', `"${name}" 목소리가 이 맥에서 지워집니다. 이미 만든 음성은 그대로 남습니다.`, '지우기'))) return;
+  try { await api(`/api/voices?name=${encodeURIComponent(name)}`, { method: 'DELETE' }); toast(`"${name}" 목소리를 지웠습니다.`); } catch (e) { toast(e.message, true); }
+  await loadVoices();
+};
 $('#sp-voice-add').onclick = async () => {
   const f = $('#sp-voice-file').files[0];
   const name = $('#sp-voice-name').value.trim() || '내 목소리';
   if (!f) return toast('녹음 파일을 골라 주세요.');
+  const btn = $('#sp-voice-add');
+  if (btn.disabled) return; // 올리는 동안 또 누르면 두 번 등록된다
+  btn.disabled = true;
   try {
-    await api(`/api/voices?name=${encodeURIComponent(name)}&text=${encodeURIComponent($('#sp-voice-text').value.trim())}`, { method: 'POST', raw: f });
-    toast(`"${name}" 목소리를 등록했습니다.`); await loadVoices(); $('#sp-voice').value = name;
+    const r = await api(`/api/voices?name=${encodeURIComponent(name)}&text=${encodeURIComponent($('#sp-voice-text').value.trim())}`, { method: 'POST', raw: f });
+    const saved = r?.name || name; // 이름에 쓸 수 없는 글자가 있으면 서버가 고친 이름으로 저장된다
+    toast(`"${saved}" 목소리를 등록했습니다.`); await loadVoices(); $('#sp-voice').value = saved;
+    // 등록이 끝난 칸은 비워 둔다(같은 녹음을 또 올리지 않게)
+    $('#sp-voice-name').value = ''; $('#sp-voice-file').value = ''; $('#sp-voice-text').value = '';
   } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
 };
 
 // 악보 먼저 만들기: 가사에서 악보를 짓고 편집기를 연다 (곡은 편집기에서 「이 악보로 곡 만들기」)
@@ -667,10 +704,34 @@ function connectEvents() {
       if (state.currentId === payload.id) setPlayerInfo(payload);
       scoreHandle?.onSongUpdate?.(payload, before);
       if (before && before.status === 'generating' && payload.status === 'ready' && !state.currentId) loadSong(payload.id, { autoplay: false });
-    } else if (type === 'removed') { state.songs.delete(payload.id); renderList(); renderWorkspaces(); }
+    } else if (type === 'removed') {
+      state.songs.delete(payload.id);
+      // 완전히 지운 곡이 재생기에 올라 있었다면 멈추고 비운다(지운 곡이 계속 흐르지 않게)
+      if (state.currentId === payload.id) {
+        state.currentId = null;
+        audio.pause(); audio.removeAttribute('src'); audio.load();
+        setPlayerInfo(null);
+        $('#pl-cur').textContent = '0:00'; $('#pl-dur').textContent = '0:00'; $('#pl-range').value = 0;
+      }
+      if (state.scoreOpen === payload.id) closeScore();
+      renderList(); renderWorkspaces();
+    }
   };
   es.onerror = () => { $('#st-dot').className = 'dot bad'; $('#st-text').textContent = '서버와 연결이 끊겼습니다'; };
-  es.onopen = () => refreshStatus();
+  // 앱을 껐다 켠 뒤 다시 이어지면, 끊긴 동안 바뀐 것(끝난 곡·멈춘 작업)을 놓치지 않게 목록을 새로 받는다
+  let opened = false;
+  es.onopen = async () => {
+    refreshStatus();
+    if (opened) {
+      try {
+        const { songs } = await api('/api/songs');
+        state.songs.clear();
+        for (const s of songs) state.songs.set(s.id, s);
+        renderList(); renderWorkspaces();
+      } catch {}
+    }
+    opened = true;
+  };
 }
 async function init() {
   const { songs } = await api('/api/songs');
