@@ -17,3 +17,8 @@ test/cover/
 test/retune/
 test/synth/
 .DS_Store
+# 측정용 캐시·결과·기준(내려받은 곡에서 만든 것)
+test/eval/cache/
+test/eval/out/
+test/eval/ref/
+test/eval/album
