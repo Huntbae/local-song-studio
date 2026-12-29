@@ -34,6 +34,62 @@ export function romanize(s) {
   return { letters: out, vowelAt: Math.max(0, vowelAt) };
 }
 
+// 겹받침이 자음 앞·끝에서 내는 소리, 받침이 끝에서 내는 대표 소리 (TAIL 번호 기준)
+const T_ = Object.fromEntries(TAIL.map((t, i) => [t || '_', i]));
+const TAIL_SPLIT = { gs: ['g', 's'], nj: ['n', 'j'], nh: ['n', 'h'], lg: ['l', 'g'], lm: ['l', 'm'], lb: ['l', 'b'], ls: ['l', 's'], lt: ['l', 't'], lp: ['l', 'p'], lh: ['l', 'h'], bs: ['b', 's'] };
+const TAIL_ONE = { gs: 'g', nj: 'n', nh: 'n', lg: 'g', lm: 'm', lb: 'l', ls: 'l', lt: 'l', lp: 'b', lh: 'l', bs: 'b' };
+const TAIL_END = { gg: 'g', k: 'g', s: 'd', ss: 'd', j: 'd', c: 'd', t: 'd', h: 'd', p: 'b' };
+const NASAL = { g: 'ng', d: 'n', b: 'm' };
+const LEAD_OF = { g: 'g', gg: 'gg', n: 'n', d: 'd', l: 'r', m: 'm', b: 'b', s: 's', ss: 'ss', j: 'j', c: 'c', k: 'k', t: 't', p: 'p' };
+const ASPIRATE = { g: 'k', d: 't', b: 'p', j: 'c' };
+
+/**
+ * 가사 단위들을 소리 나는 대로 로마자로 바꾼다(한글만. 다른 글자는 romanize와 같다).
+ * 연음(받침이 뒤 음절의 첫소리로 넘어감), 겹받침, 끝소리 규칙, 비음화, ㅎ 소리를 반영한다. 같은 줄 안에서만 이어 읽는다.
+ */
+export function pronounce(units) {
+  const syl = units.map((u) => {
+    const str = String(u.s);
+    if (str.length !== 1) return null;
+    const c = str.charCodeAt(0) - 0xac00;
+    if (c < 0 || c > 11171) return null;
+    return { l: LEAD[Math.floor(c / 588)], v: VOWEL[Math.floor((c % 588) / 28)], t: TAIL[c % 28], li: Math.floor(c / 588) };
+  });
+  for (let i = 0; i < syl.length; i++) {
+    const a = syl[i]; if (!a || !a.t) continue;
+    const b = syl[i + 1] && units[i + 1].line === units[i].line ? syl[i + 1] : null;
+    if (b && b.li === 11) {
+      // 뒤가 모음으로 시작: 받침(겹받침이면 뒤쪽 자음)이 넘어간다. ㅇ 받침은 넘어가지 않고, ㅎ은 사라진다
+      if (a.t === 'ng') continue;
+      const sp = TAIL_SPLIT[a.t];
+      let move = sp ? sp[1] : a.t;
+      a.t = sp ? sp[0] : '';
+      if (move === 'h') { if (!sp) continue; move = sp[0]; a.t = ''; } // 좋아 → 조아, 많이 → 마니, 싫어 → 시러
+      if (b.v === 'i' && (move === 'd' || move === 't')) move = move === 'd' ? 'j' : 'c'; // 굳이 → 구지, 같이 → 가치
+      b.l = LEAD_OF[move] ?? move; b.li = -1;
+      continue;
+    }
+    // 자음 앞이나 줄 끝: 겹받침은 하나만, 나머지는 대표 소리로
+    const hTail = a.t === 'h' || a.t === 'nh' || a.t === 'lh';
+    let t = TAIL_ONE[a.t] ?? a.t;
+    if (hTail && b && ASPIRATE[b.l]) { b.l = ASPIRATE[b.l]; t = a.t === 'h' ? '' : t; } // 좋다 → 조타
+    else if (b && b.l === 'h' && ASPIRATE[TAIL_END[t] ?? t]) { b.l = ASPIRATE[TAIL_END[t] ?? t]; b.li = -1; t = ''; } // 축하 → 추카
+    else {
+      t = TAIL_END[t] ?? t;
+      if (b && (b.l === 'n' || b.l === 'm') && NASAL[t]) t = NASAL[t]; // 국물 → 궁물
+      else if (b && b.l === 'r' && t === 'n') t = 'l'; // 신라 → 실라
+      else if (b && b.l === 'n' && t === 'l') { b.l = 'r'; } // 설날 → 설랄
+    }
+    a.t = t;
+  }
+  return units.map((u, i) => {
+    const x = syl[i];
+    if (!x) return romanize(u.s);
+    const t = x.t === 'l' ? 'l' : x.t;
+    return { letters: x.l + x.v + t, vowelAt: x.l.length };
+  });
+}
+
 let sessionPromise = null;
 async function getSession(modelPath) {
   if (!sessionPromise) {
@@ -90,7 +146,11 @@ export async function emissions(x16, modelPath, onProgress = () => {}) {
  * mask: 프레임별 0/1 (0이면 노래가 없는 구간이라 글자를 놓지 않는다)
  * lineOf: 글자마다 가사 줄 번호. 주어지면 "부르지 않은 줄"을 통째로 건너뛸 수 있다.
  */
-export function ctcAlign(logp, T, tokens, mask = null, lineOf = null, skipChar = null) {
+export function ctcAlign(logp, T, tokens, mask = null, lineOf = null, skipChar = null, extra = null) {
+  // extra.anchor: 글자마다 받아쓰기가 들은 때(프레임, 없으면 -1). 그때에서 멀리 떨어진 자리에 놓이면 값을 치른다(상한 있음)
+  // extra.voiced: 프레임마다 노래가 있는지(0/1). 줄과 줄 사이의 쉼이 노래 위에 놓이면 값을 치른다(가사로 설명되지 않은 노래)
+  const anchor = extra?.anchor || null, voicedF = extra?.voiced || null;
+  const A_TOL = extra?.anchorTol ?? 10, A_LAM = extra?.anchorLam ?? 0.05, A_CAP = extra?.anchorCap ?? 2, V_PEN = extra?.voicedPen ?? 0;
   const S = tokens.length, Z = 2 * S + 1;
   if (!S || T < 2) return null;
   const NEG = -1e30, MAXSKIP = 8;
@@ -115,9 +175,12 @@ export function ctcAlign(logp, T, tokens, mask = null, lineOf = null, skipChar =
   const inLine = new Uint8Array(Z);
   if (lineOf) for (let k = 1; k < S; k++) if (lineOf[k] === lineOf[k - 1]) inLine[2 * k] = 1;
   const em = (t, z) => {
-    if (z % 2 === 0) return logp[t * V + BLANK] - (inLine[z] ? INLINE : 0);
+    if (z % 2 === 0) return logp[t * V + BLANK] - (inLine[z] ? INLINE : voicedF && voicedF[t] ? V_PEN : 0);
     if (mask && !mask[t]) return NEG;
-    return logp[t * V + tokens[(z - 1) >> 1]];
+    const k = (z - 1) >> 1;
+    let e = logp[t * V + tokens[k]];
+    if (anchor && anchor[k] >= 0) { const d = Math.abs(t - anchor[k]) - A_TOL; if (d > 0) e -= Math.min(A_CAP, A_LAM * d); }
+    return e;
   };
   prev[0] = em(0, 0); prev[1] = em(0, 1);
   for (let i = 1; i < Math.min(lines.length, MAXSKIP + 1); i++) prev[lines[i].first] = em(0, lines[i].first) - skipCost(0, i);
@@ -173,10 +236,10 @@ export function ctcAlign(logp, T, tokens, mask = null, lineOf = null, skipChar =
  * @param {{midi:Float32Array, hopSec:number}} [track] 음높이 추적 결과(노래가 있는 구간만 쓰기 위함)
  * @returns {Promise<{times:{t:number|null, end?:number, conf:number, score?:number}[], meanScore:number}>}
  */
-export async function alignLyricsAudio(x16, units, modelPath, { track = null, onProgress = () => {} } = {}) {
-  const { logp, T } = await emissions(x16, modelPath, onProgress);
+export async function alignLyricsAudio(x16, units, modelPath, { track = null, emis = null, onProgress = () => {}, words = null, anchorTimes = null, v2 = true, g2p = true, ...tune } = {}) {
+  const { logp, T } = emis || await emissions(x16, modelPath, onProgress);
   const tokens = [], owner = [], vowelIdx = [];
-  const roman = units.map((u) => romanize(u.s));
+  const roman = g2p ? pronounce(units) : units.map((u) => romanize(u.s));
   const lineOf = [];
   roman.forEach((r, ui) => {
     vowelIdx[ui] = tokens.length + Math.min(r.vowelAt, Math.max(0, r.letters.length - 1));
@@ -193,7 +256,36 @@ export async function alignLyricsAudio(x16, units, modelPath, { track = null, on
       for (let q = Math.max(0, g - pad); q <= Math.min(T - 1, g + pad); q++) mask[q] = 1;
     }
   }
-  const al = ctcAlign(logp, T, tokens, mask, lineOf) || ctcAlign(logp, T, tokens, null, lineOf);
+  // 받아쓰기가 들은 때(음절별)를 길잡이로 쓴다: 앞뒤 음절과 순서·간격이 맞는 것만
+  let extra = null;
+  if (v2) {
+    const anchor = new Int32Array(tokens.length).fill(-1);
+    if (anchorTimes) {
+      const ok = (i) => anchorTimes[i] && anchorTimes[i].t != null && anchorTimes[i].conf >= 0.6;
+      for (let k = 0; k < tokens.length; k++) {
+        const ui = owner[k];
+        if (!ok(ui)) continue;
+        const a = anchorTimes[ui].t;
+        const near = (j) => j >= 0 && j < units.length && ok(j) && Math.abs(anchorTimes[j].t - a) < 3;
+        if (near(ui - 1) || near(ui + 1)) anchor[k] = Math.round(a / FRAME_SEC);
+      }
+    }
+    // 노래가 또렷이 있는 프레임(0.15초 넘게 이어진 소리)
+    let voiced = null;
+    if (track) {
+      voiced = new Uint8Array(T);
+      const minRun = Math.round(0.15 / track.hopSec);
+      for (let i = 0; i < track.midi.length;) {
+        if (track.midi[i] !== track.midi[i]) { i++; continue; }
+        let j = i; while (j < track.midi.length && track.midi[j] === track.midi[j]) j++;
+        if (j - i >= minRun) for (let g = Math.round((i * track.hopSec) / FRAME_SEC); g <= Math.min(T - 1, Math.round((j * track.hopSec) / FRAME_SEC)); g++) voiced[g] = 1;
+        i = j;
+      }
+    }
+    extra = { anchor, voiced, ...tune };
+  }
+  const SK = v2 ? (tune.skipChar ?? 1000) : null;
+  const al = ctcAlign(logp, T, tokens, mask, lineOf, SK, extra) || ctcAlign(logp, T, tokens, null, lineOf, SK, extra);
   if (al) {
     // 줄 단위 정보
     const L = [];
@@ -259,5 +351,25 @@ export async function alignLyricsAudio(x16, units, modelPath, { track = null, on
     times[ui] = { t: tVowel, start: tStart, end: al[k1].end * FRAME_SEC, score, conf: score > -3 ? 1 : score > -6 ? 0.6 : 0.3 };
     tot += score; cnt++;
   });
-  return { times, meanScore: cnt ? tot / cnt : -20 };
+  // 부르지 않은 줄 가려내기: 가사에는 있지만 노래에 없는 줄은 억지로 놓으면 한곳에 몰리거나(음절당 시간이 너무 짧다) 노래가 없는 자리에 놓인다.
+  // 글자가 또렷이 들리지 않았고, 받아쓰기도 그 줄을 듣지 못했을 때만 '부르지 않음'으로 본다.
+  const unsung = [];
+  if (v2) {
+    const hop = track ? track.hopSec : 0;
+    let i = 0;
+    while (i < units.length) {
+      let j = i; while (j < units.length && units[j].line === units[i].line) j++;
+      const tm = times.slice(i, j).filter((x) => x.t !== null);
+      if (tm.length === j - i && j - i >= 2) {
+        const t0 = tm[0].start, t1 = tm[tm.length - 1].end, score = tm.reduce((a, x) => a + x.score, 0) / tm.length, rate = (t1 - t0) / (j - i);
+        let vf = 1;
+        if (track) { let v = 0, n = 0; for (let q = Math.round(t0 / hop); q < Math.round(t1 / hop) && q < track.midi.length; q++) { n++; if (track.midi[q] === track.midi[q]) v++; } vf = n ? v / n : 0; }
+        let heard = 0; if (anchorTimes) for (let k = i; k < j; k++) if (anchorTimes[k] && anchorTimes[k].t != null && anchorTimes[k].conf >= 0.6 && Math.abs(anchorTimes[k].t - (t0 + t1) / 2) < Math.max(4, t1 - t0)) heard++;
+        const bad = score < (tune.unsungScore ?? -4.5) && (rate < (tune.unsungRate ?? 0.12) || vf < 0.3) && heard < (j - i) * 0.5;
+        if (bad) { unsung.push({ line: units[i].line, t0, t1, score: +score.toFixed(2), rate: +rate.toFixed(3), voiced: +vf.toFixed(2), heard }); for (let k = i; k < j; k++) { tot -= times[k].score; cnt--; times[k] = { t: null, conf: 0, skipped: true }; } }
+      }
+      i = j;
+    }
+  }
+  return { times, meanScore: cnt ? tot / cnt : -20, unsung };
 }

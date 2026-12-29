@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 
 /** WAV 버퍼를 읽어 채널별 Float32Array로 돌려준다 */
 export function decodeWav(buf) {
+  if (!buf || buf.byteLength < 12) throw new Error('WAV 파일이 아닙니다');
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const tag = (o) => String.fromCharCode(dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2), dv.getUint8(o + 3));
   if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') throw new Error('WAV 파일이 아닙니다');
@@ -12,13 +13,14 @@ export function decodeWav(buf) {
     let size = dv.getUint32(pos + 4, true);
     const body = pos + 8;
     if (id === 'fmt ') {
+      if (size < 16 || body + 16 > buf.byteLength) throw new Error('WAV 구조를 읽을 수 없습니다');
       fmt = {
         format: dv.getUint16(body, true),
         channels: dv.getUint16(body + 2, true),
         sampleRate: dv.getUint32(body + 4, true),
         bits: dv.getUint16(body + 14, true),
       };
-      if (fmt.format === 0xfffe && size >= 26) fmt.format = dv.getUint16(body + 24, true);
+      if (fmt.format === 0xfffe && size >= 26 && body + 26 <= buf.byteLength) fmt.format = dv.getUint16(body + 24, true);
     } else if (id === 'data') {
       dataOff = body;
       dataLen = Math.min(size, buf.byteLength - body);
@@ -28,6 +30,11 @@ export function decodeWav(buf) {
   }
   if (!fmt || dataOff < 0) throw new Error('WAV 구조를 읽을 수 없습니다');
   const { channels: nch, bits, format } = fmt;
+  // 머리말 값이 이상하면(채널 0개, 표본화 주파수 0 등) 읽지 않는다. 그대로 읽으면 끝없이 돌거나 잡음이 된다
+  const okBits = format === 3 ? [32, 64] : format === 1 ? [8, 16, 24, 32] : [];
+  if (!okBits.includes(bits)) throw new Error(format === 1 || format === 3 ? '지원하지 않는 WAV 비트 수: ' + bits : '지원하지 않는 WAV 형식입니다 (' + format + ')');
+  if (!(nch >= 1 && nch <= 16)) throw new Error('지원하지 않는 WAV 채널 수: ' + nch);
+  if (!(fmt.sampleRate >= 2000 && fmt.sampleRate <= 384000)) throw new Error('지원하지 않는 WAV 표본화 주파수: ' + fmt.sampleRate);
   const bytes = bits / 8;
   const frames = Math.floor(dataLen / (bytes * nch));
   const chans = [];

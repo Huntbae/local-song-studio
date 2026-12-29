@@ -72,7 +72,7 @@ export function syncLyrics(gridNotes, units, words, o) {
     units = keep.map((i) => units[i]);
     times = keep.map((i) => o.times[i]);
     matched = o.matched ?? 1;
-    o = { ...o, _skipped: skippedN };
+    o = { ...o, _skipped: skippedN, _orig: keep };
   } else ({ times, matched } = unitTimes(units, words));
   const N = units.length;
   // 후보 자리: 실제 음표 시작(S: 또렷한 시작, L: 이어 부르며 음만 바뀜)과 긴 음표 안의 격자 자리(V: 음표를 나눠야 함)
@@ -137,12 +137,29 @@ export function syncLyrics(gridNotes, units, words, o) {
     }
   }
   const unitAt = new Int32Array(M).fill(-1);
+  const droppedUnits = [];
   let i = N, j = M;
   while (i > 0 || j > 0) {
     const t = i > 0 && j > 0 ? TB[i * W + j] : i > 0 ? 2 : 1;
     if (t === 0) { unitAt[j - 1] = i - 1; i--; j--; }
     else if (t === 1) j--;
-    else { res.dropped++; i--; }
+    else { res.dropped++; droppedUnits.push(i - 1); i--; }
+  }
+  // 자리를 얻지 못한 음절(너무 빨리 불러 칸이 모자란 경우): 버리지 않고 바로 앞 음절의 음표에 함께 적는다(없으면 바로 뒤 음절)
+  const extra = new Map(); // 음절 번호 → { before:[], after:[] }
+  if (o.mergeDropped && droppedUnits.length) {
+    const placedSorted = []; for (let q = 0; q < M; q++) if (unitAt[q] >= 0) placedSorted.push(unitAt[q]);
+    placedSorted.sort((a, b) => a - b);
+    for (const u of droppedUnits.sort((a, b) => a - b)) {
+      let prev = -1, next = -1;
+      for (const p of placedSorted) { if (p < u) prev = p; else if (p > u) { next = p; break; } }
+      const sameLine = (p) => p >= 0 && units[p].line === units[u].line;
+      const host = sameLine(prev) ? prev : sameLine(next) ? next : prev >= 0 ? prev : next;
+      if (host < 0) continue;
+      if (!extra.has(host)) extra.set(host, { before: [], after: [] });
+      (host < u ? extra.get(host).after : extra.get(host).before).push(u);
+      res.merged = (res.merged || 0) + 1;
+    }
   }
   // 음표에 반영 (V 자리에 배치된 음절은 음표를 나눈다)
   const out = [];
@@ -166,6 +183,9 @@ export function syncLyrics(gridNotes, units, words, o) {
       if (pc.u >= 0) {
         const unit = units[pc.u];
         o2.l = unit.s;
+        o2.ui = o._orig ? o._orig[pc.u] : pc.u;
+        const ex = extra.get(pc.u);
+        if (ex) { o2.l = ex.before.map((q) => units[q].s).join('') + unit.s + ex.after.map((q) => units[q].s).join(''); o2.um = [...ex.before, ...ex.after].map((q) => (o._orig ? o._orig[q] : q)); }
         if (!unit.last && /^[A-Za-z\u00C0-\u024F']/.test(unit.s)) o2.h = true;
         if (secOfUnit.has(pc.u)) o2.sec = secOfUnit.get(pc.u);
         res.placed++;
