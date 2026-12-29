@@ -9,6 +9,7 @@ import { alignLyricsAudio } from './dsp/align.mjs';
 import { parseLyrics } from './dsp/lyrics.mjs';
 import { renderScore, renderVoice, verifyScore, saveTrack } from './verify.mjs';
 import { tickToTime, barTicks } from '../web/score-core.js';
+import { renderArrangement, mixGuide } from './synth.mjs';
 
 /** 악보를 따르는 정도 → 생성 모델 설정. noise: 안내 음원을 얼마나 그대로 남기고 시작하는가 */
 export const FOLLOW = {
@@ -24,14 +25,20 @@ export function scoreSeconds(score) { return Math.max(0, tickToTime(score, (scor
  * 안내 음원(48kHz 스테레오 WAV): 멜로디를 사람이 "아~"로 부르는 듯한 소리로 낸다. 연주곡은 피아노 음색 + 왼손 반주.
  * 생성 모델은 이 소리의 가락·박자·길이를 뼈대로 삼아 곡을 만든다.
  */
-export function guideWav(score, { instrumental = false, minSec = 12 } = {}) {
-  const SR = 48000, dur = Math.max(minSec, scoreSeconds(score));
+export function guideWav(score, { instrumental = false, minSec = 12, maxSec = Infinity, arr = null, accDb = -8 } = {}) {
+  const SR = 48000, dur = Math.min(maxSec, Math.max(minSec, scoreSeconds(score)));
   let mono;
   if (instrumental) {
     const r = renderScore(score, SR, dur);
     mono = new Float32Array(r.melody.length);
-    for (let i = 0; i < mono.length; i++) mono[i] = Math.max(-1, Math.min(1, 1.6 * r.melody[i] + r.chords[i]));
+    if (arr) for (let i = 0; i < mono.length; i++) mono[i] = 1.6 * r.melody[i];
+    else for (let i = 0; i < mono.length; i++) mono[i] = Math.max(-1, Math.min(1, 1.6 * r.melody[i] + r.chords[i]));
   } else mono = renderVoice(score, SR, dur);
+  if (arr && arr.tracks && arr.tracks.length) {
+    // 편곡(더한 악기)을 가락 뒤에 깐다. 가락이 묻히지 않게 반주는 작게 섞는다
+    const m = mixGuide(mono, renderArrangement(score, arr, SR, dur), accDb);
+    return { wav: encodeWav([m.L, m.R], SR), duration: dur };
+  }
   return { wav: encodeWav([mono, mono], SR), duration: dur };
 }
 

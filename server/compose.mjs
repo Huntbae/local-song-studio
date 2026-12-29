@@ -59,7 +59,7 @@ export function composeScore(o) {
     lines[lines.length - 1].syl.push(u);
   }
   if (!lines.length) { // 가사가 없으면 8줄짜리 연주 멜로디
-    for (let i = 0; i < 8; i++) lines.push({ line: i, sec: i === 0 ? 'A' : i === 4 ? 'B' : null, secName: i < 4 ? 'A' : 'B', syl: Array.from({ length: [7, 6, 7, 5][i % 4] }, (_, q, a) => ({ s: '', last: q === a.length - 1 })) });
+    for (let i = 0; i < 8; i++) { const len = [7, 6, 7, 5][i % 4]; lines.push({ line: i, sec: i === 0 ? 'A' : i === 4 ? 'B' : null, secName: i < 4 ? 'A' : 'B', syl: Array.from({ length: len }, (_, q) => ({ s: '', last: q === len - 1 })) }); }
   }
   // 구성 묶기
   const sections = [];
@@ -90,7 +90,8 @@ export function composeScore(o) {
     sc.lines.forEach((ln, li) => {
       const n = ln.syl.length;
       const U0 = (phraseBars * BT) / E; // 한 줄에 들어가는 8분음표 자리 수
-      const bars = n > U0 - 2 ? phraseBars * 2 : phraseBars;
+      let bars = n > U0 - 2 ? phraseBars * 2 : phraseBars;
+      while (n > (bars * BT) / E - 2) bars += phraseBars; // 아주 긴 줄은 음절이 다 들어갈 때까지 마디를 늘린다 (넘친 음절이 사라지지 않도록)
       const U = (bars * BT) / E - 2; // 끝의 숨 쉴 자리는 비운다
       let pat = cached?.[li];
       if (!pat) {

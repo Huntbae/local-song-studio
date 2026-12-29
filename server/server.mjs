@@ -7,8 +7,10 @@ import { execFile } from 'node:child_process';
 import { PORT, WEB_DIR, DATA_DIR, SEP_MODEL, PITCH_MODEL, loadSettings, saveSettings, findFfmpeg } from './config.mjs';
 import { verifyScore, loadTrack } from './verify.mjs';
 import { composeScore } from './compose.mjs';
-import { scoreSeconds } from './follow.mjs';
-import { normalize } from '../web/score-core.js';
+import { scoreSeconds, guideWav } from './follow.mjs';
+import { cleanArrange, withIntroOutro, arrange, arrangementMidi } from '../web/arrange.js';
+import { normalize, sanitize } from '../web/score-core.js';
+import { parseKeyName } from './dsp/beat.mjs';
 import * as store from './store.mjs';
 import * as mlx from './mlx.mjs';
 import * as jobs from './jobs.mjs';
@@ -36,15 +38,48 @@ async function readBody(req, limit = 600 * 1024 * 1024) {
   for await (const c of req) { size += c.length; if (size > limit) throw new Error('파일이 너무 큽니다'); parts.push(c); }
   return Buffer.concat(parts);
 }
+/** 잘못된 요청(보낸 쪽 잘못)을 알리는 오류. 주소 처리 끝에서 이 상태 번호로 답한다 */
+function bad(message, status = 400) { const e = new Error(message); e.status = status; return e; }
+
+/** 요청 본문을 JSON으로 읽는다. 항상 객체를 돌려준다(빈 본문·배열·단순 값은 빈 객체로 본다) */
 async function readJSON(req) {
   const buf = await readBody(req, 50 * 1024 * 1024);
   if (!buf.length) return {};
-  return JSON.parse(buf.toString('utf8'));
+  let v;
+  try { v = JSON.parse(buf.toString('utf8')); } catch { throw bad('요청 내용을 읽을 수 없습니다(형식 오류).'); }
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 }
+
+// ───────── 들어온 값 다듬기 ─────────
+/** 글자 값: 글이나 숫자가 아니면 빈 글. 줄바꿈을 살릴지(multiline) 고를 수 있다 */
+function str(v, max, multiline = false) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  let s = String(v).replace(/\r\n?/g, '\n');
+  s = multiline ? s.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '') : s.replace(/[\u0000-\u001f\u007f]+/g, ' ');
+  return s.trim().slice(0, max);
+}
+const flag = (v) => v === true || v === 1 || v === 'true' || v === '1';
+const TIME_SIGS = ['4/4', '3/4', '6/8', '2/4'];
+/** 조 이름을 'C major' 꼴로 맞춘다. 알아볼 수 없으면 null */
+function cleanKey(v) {
+  if (typeof v !== 'string' || !/^\s*[A-Ga-g]\s*[#b♯♭]?\s*(major|minor|maj|min|m)?\s*$/i.test(v)) return null;
+  const k = parseKeyName(v);
+  if (!k) return null;
+  const flat = [5, 10, 3, 8, 1].includes(k.mode === 'minor' ? (k.tonic + 3) % 12 : k.tonic);
+  const name = (flat ? ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'] : ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'])[k.tonic];
+  return `${name} ${k.mode}`;
+}
+const cleanVocal = (v) => (['auto', 'male', 'female'].includes(v) ? v : 'auto');
+const cleanTitle = (v) => str(v, 200);
+function cleanWorkspace(v) { return str(v, 60) || loadSettings().workspaces[0] || '내 작업공간'; }
+function cleanSeed(v) { const n = num(v, 0, 2 ** 31 - 1); return n === null ? null : Math.floor(n); }
 
 function sendFile(req, res, file, { download } = {}) {
   let st;
   try { st = fs.statSync(file); } catch { return fail(res, 404, '파일이 없습니다'); }
+  if (!st.isFile()) return fail(res, 404, '파일이 없습니다');
+  // 읽다가 오류가 나도(파일이 그새 지워짐 등) 서버가 죽지 않도록 한다
+  const pipe = (stream) => { stream.on('error', () => { if (!res.headersSent) fail(res, 404, '파일이 없습니다'); else res.destroy(); }); stream.pipe(res); };
   const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
   const headers = { 'content-type': type, 'accept-ranges': 'bytes', 'cache-control': 'no-cache' };
   if (download) headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(download)}`;
@@ -56,17 +91,18 @@ function sendFile(req, res, file, { download } = {}) {
     if (end >= st.size) end = st.size - 1;
     if (start > end) { res.writeHead(416, { 'content-range': `bytes */${st.size}` }); return res.end(); }
     res.writeHead(206, { ...headers, 'content-range': `bytes ${start}-${end}/${st.size}`, 'content-length': end - start + 1 });
-    return fs.createReadStream(file, { start, end }).pipe(res);
+    if (req.method === 'HEAD') return res.end();
+    return pipe(fs.createReadStream(file, { start, end }));
   }
   res.writeHead(200, { ...headers, 'content-length': st.size });
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(file).pipe(res);
+  pipe(fs.createReadStream(file));
 }
 
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     if (!FFMPEG) return reject(new Error('ffmpeg가 없어 이 기능을 쓸 수 없습니다. (WAV 파일은 그대로 쓸 수 있습니다)'));
-    execFile(FFMPEG, ['-y', '-loglevel', 'error', ...args], { maxBuffer: 1 << 24 }, (err, so, se) => (err ? reject(new Error('ffmpeg 오류: ' + (se || err.message).slice(0, 300))) : resolve()));
+    execFile(FFMPEG, ['-nostdin', '-y', '-loglevel', 'error', ...args], { maxBuffer: 1 << 24, timeout: 15 * 60 * 1000 }, (err, so, se) => (err ? reject(new Error('ffmpeg 오류: ' + (se || err.message).slice(0, 300))) : resolve()));
   });
 }
 
@@ -108,7 +144,7 @@ function autoDuration(lyrics, bpm, timeSig, instrumental) {
   const est = 14 + lines.length * beatsPerLine * (60 / bpm) * 1.08 + sections * 2.5;
   return Math.round(Math.max(30, Math.min(300, est)));
 }
-const num = (v, lo, hi) => { if (v === null || v === undefined || v === '') return null; const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
+const num = (v, lo, hi) => { if ((typeof v !== 'number' && typeof v !== 'string') || v === '') return null; const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; };
 
 // ───────── 실시간 알림(SSE) ─────────
 const clients = new Set();
@@ -161,7 +197,7 @@ async function handleLyrics(req, res) {
     if (t) res.write(t);
   });
   req.on('close', () => { if (!res.writableEnded) run.abort(); });
-  try { await run; } catch (e) { if (!res.writableEnded) res.write(`\n[오류] ${e.message}`); }
+  try { await run; } catch (e) { if (!res.writableEnded && !res.destroyed) res.write(`\n[오류] ${mlx.friendly(e)}`); }
   res.end();
 }
 
@@ -182,9 +218,12 @@ async function synthSpeech(models, song) {
   let ref = null;
   if (p.mode === 'clone') {
     if (!models.ttsClone) throw new Error('목소리 복제 모델(Qwen3-TTS Base)을 찾지 못했습니다.');
-    const wav = await fsp.readFile(path.join(VOICES_DIR, p.voice + '.wav'));
+    const vname = voiceName(p.voice);
+    let wav;
+    try { if (!vname) throw new Error('no voice'); wav = await fsp.readFile(path.join(VOICES_DIR, vname + '.wav')); }
+    catch { throw new Error('등록된 목소리를 찾지 못했습니다. 목소리를 다시 등록해 주세요.'); }
     let refText = '';
-    try { refText = (await fsp.readFile(path.join(VOICES_DIR, p.voice + '.txt'), 'utf8')).trim(); } catch {}
+    try { refText = (await fsp.readFile(path.join(VOICES_DIR, vname + '.txt'), 'utf8')).trim(); } catch {}
     ref = { ref_audio: wav.toString('base64'), ...(refText ? { ref_text: refText } : {}) };
   } else if (!models.ttsDesign) throw new Error('목소리 디자인 모델(Qwen3-TTS VoiceDesign)을 찾지 못했습니다.');
   const pcm = [];
@@ -252,7 +291,9 @@ function lyricsFromScore(score, original) {
 function baseMeta(extra) {
   return { id: store.newId(), createdAt: Date.now(), status: 'queued', liked: false, trashed: false, hasAudio: false, hasScore: false, scoreStatus: 'none', ...extra };
 }
-const safeName = (s) => String(s || '제목 없음').replace(/[\\/:*?"<>|\n\r]+/g, ' ').trim().slice(0, 80) || '제목 없음';
+const safeName = (s) => str(s, 400).replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').replace(/^[.\s]+/, '').trim().slice(0, 80) || '제목 없음';
+/** 목소리 이름(파일 이름으로 쓴다). 쓸 수 없으면 빈 글 */
+const voiceName = (s) => { const n = str(s, 400).replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').replace(/^[.\s]+/, '').trim().slice(0, 80); return n; };
 
 // ───────── 주소 처리 ─────────
 async function handleApi(req, res, url) {
@@ -267,7 +308,12 @@ async function handleApi(req, res, url) {
   // 처음 준비(모델 확인·내려받기)
   if (seg[1] === 'setup') {
     if (!seg[2] && m === 'GET') return sendJSON(res, await setup.status());
-    if (seg[2] === 'download' && m === 'POST') { const b = await readJSON(req); return sendJSON(res, { started: setup.start({ local: b.local, remote: b.remote }) }); }
+    if (seg[2] === 'download' && m === 'POST') {
+      const b = await readJSON(req);
+      // 목록이 없으면(안 보냄) 필수 가운데 빠진 것 전부, 목록이 이상하면 아무것도 받지 않는다
+      const ids = (v) => (v === undefined || v === null ? undefined : Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+      return sendJSON(res, { started: setup.start({ local: ids(b.local), remote: ids(b.remote) }) });
+    }
     if (seg[2] === 'cancel' && m === 'POST') { setup.cancel(); return sendJSON(res, { ok: true }); }
     if (seg[2] === 'open' && m === 'POST') { const b = await readJSON(req); return sendJSON(res, { ok: await setup.open(b.what) }); }
   }
@@ -281,14 +327,20 @@ async function handleApi(req, res, url) {
   if (seg[1] === 'settings' && m === 'PUT') {
     const body = await readJSON(req);
     const s = loadSettings();
-    if (body.models) Object.assign(s.models, body.models);
+    if (body.models && typeof body.models === 'object' && !Array.isArray(body.models)) {
+      for (const role of Object.keys(s.models)) if (typeof body.models[role] === 'string') s.models[role] = body.models[role].trim().slice(0, 200);
+    }
     if (typeof body.translateStyle === 'boolean') s.translateStyle = body.translateStyle;
-    if (Array.isArray(body.workspaces)) s.workspaces = body.workspaces.map((w) => String(w).trim()).filter(Boolean).slice(0, 50);
+    if (Array.isArray(body.workspaces)) {
+      const ws = [...new Set(body.workspaces.filter((w) => typeof w === 'string').map((w) => str(w, 60)).filter(Boolean))].slice(0, 50);
+      s.workspaces = ws.length ? ws : ['내 작업공간']; // 작업공간은 적어도 하나 있어야 한다
+    }
     saveSettings(s);
     return sendJSON(res, s);
   }
   if (seg[1] === 'models' && m === 'GET') {
-    const list = await mlx.listModels(true);
+    let list;
+    try { list = await mlx.listModels(true); } catch { return fail(res, 503, '모델 서버(MLX-Serve)가 꺼져 있어 모델 목록을 가져오지 못했습니다.'); }
     return sendJSON(res, list.map((x) => ({ id: x.id, capabilities: x.capabilities, size: x.bytes_on_disk, loaded: x.loaded })));
   }
   if (seg[1] === 'lyrics' && m === 'POST') return handleLyrics(req, res);
@@ -296,20 +348,22 @@ async function handleApi(req, res, url) {
   // 악보 먼저: 가사에서 악보(멜로디+코드)를 지어 곡 없이 악보만 있는 항목을 만든다
   if (seg[1] === 'compose' && m === 'POST') {
     const b = await readJSON(req);
-    const instrumental = !!b.instrumental;
-    const lyrics = instrumental ? '' : String(b.lyrics || '').trim();
-    const style = String(b.style || '').trim();
-    if (!instrumental && !lyrics) return fail(res, 400, '가사가 비어 있습니다. 가사를 적거나 "연주곡"을 켜 주세요.');
-    const timeSig = ['4/4', '3/4', '6/8', '2/4'].includes(b.timeSig) ? b.timeSig : autoTimeSig(style);
-    const bpm = num(b.bpm, 40, 220) ?? autoBpm(style);
-    const key = b.key && b.key !== 'auto' ? String(b.key) : autoKey(style);
-    const seed = num(b.seed, 0, 2 ** 31) ?? rnd(1, 2 ** 31 - 1);
-    const title = String(b.title || '').trim() || '제목 없음';
-    const score = normalize(composeScore({ lyrics, key, bpm, timeSig, seed, title }));
+    const instrumental = flag(b.instrumental);
+    const lyrics = instrumental ? '' : str(b.lyrics, 20000, true);
+    const style = str(b.style, 1000);
+    // 구성 표시([Verse] 등)만 있고 노래할 글이 없으면 가사가 없는 것으로 본다
+    if (!instrumental && !lyrics.replace(/^\s*\[[^\]]*\]\s*$/gm, '').trim()) return fail(res, 400, '가사가 비어 있습니다. 가사를 적거나 "연주곡"을 켜 주세요.');
+    const timeSig = TIME_SIGS.includes(b.timeSig) ? b.timeSig : autoTimeSig(style);
+    const bpm = Math.round(num(b.bpm, 40, 220) ?? autoBpm(style));
+    const key = cleanKey(b.key) || autoKey(style);
+    const seed = cleanSeed(b.seed) ?? rnd(1, 2 ** 31 - 1);
+    const title = cleanTitle(b.title) || '제목 없음';
+    const score = sanitize(composeScore({ lyrics, key, bpm, timeSig, seed, title }));
+    if (!score.notes.length) return fail(res, 400, instrumental ? '악보를 짓지 못했습니다. 조건을 바꿔 다시 해 주세요.' : '노래할 가사가 없습니다. 구성 표시([Verse] 등) 아래에 가사를 적어 주세요.');
     const duration = Math.round(scoreSeconds(score));
     const meta = baseMeta({
-      type: 'song', title, lyrics, style, instrumental, workspace: b.workspace || loadSettings().workspaces[0],
-      params: { bpm, key, timeSig, duration, seed, vocal: b.vocal || 'auto' },
+      type: 'song', title, lyrics, style, instrumental, workspace: cleanWorkspace(b.workspace),
+      params: { bpm, key, timeSig, duration, seed, vocal: cleanVocal(b.vocal) },
       status: 'draft', scoreFirst: true, hasScore: true, scoreStatus: 'ready', scoreVer: Date.now(),
     });
     await store.create(meta);
@@ -319,23 +373,24 @@ async function handleApi(req, res, url) {
 
   if (seg[1] === 'generate' && m === 'POST') {
     const b = await readJSON(req);
-    const instrumental = !!b.instrumental;
-    const lyrics = String(b.lyrics || '').trim();
-    const style = String(b.style || '').trim();
+    const instrumental = flag(b.instrumental);
+    const lyrics = str(b.lyrics, 20000, true);
+    const style = str(b.style, 1000);
     if (!lyrics && !style) return fail(res, 400, '가사나 스타일 중 하나는 적어 주세요.');
     if (!instrumental && !lyrics) return fail(res, 400, '가사가 비어 있습니다. 연주곡으로 만들려면 "연주곡"을 켜 주세요.');
-    const timeSig = ['4/4', '3/4', '6/8', '2/4'].includes(b.timeSig) ? b.timeSig : autoTimeSig(style);
-    const bpm = num(b.bpm, 40, 220) ?? autoBpm(style);
-    const key = b.key && b.key !== 'auto' ? String(b.key) : autoKey(style);
-    const duration = num(b.duration, 10, 600) ?? autoDuration(lyrics, bpm, timeSig, instrumental);
-    const count = Math.max(1, Math.min(4, num(b.count, 1, 4) ?? 2));
+    const timeSig = TIME_SIGS.includes(b.timeSig) ? b.timeSig : autoTimeSig(style);
+    const bpm = Math.round(num(b.bpm, 40, 220) ?? autoBpm(style));
+    const key = cleanKey(b.key) || autoKey(style);
+    const duration = Math.round(num(b.duration, 10, 600) ?? autoDuration(lyrics, bpm, timeSig, instrumental));
+    const count = Math.floor(Math.max(1, Math.min(4, num(b.count, 1, 4) ?? 2)));
+    const title = cleanTitle(b.title) || '제목 없음', workspace = cleanWorkspace(b.workspace);
     const made = [];
     for (let i = 0; i < count; i++) {
-      const seed = i === 0 && num(b.seed, 0, 2 ** 31) !== null ? num(b.seed, 0, 2 ** 31) : rnd(1, 2 ** 31 - 1);
+      const seed = i === 0 && cleanSeed(b.seed) !== null ? cleanSeed(b.seed) : rnd(1, 2 ** 31 - 1);
       const meta = baseMeta({
-        type: 'song', title: String(b.title || '').trim() || '제목 없음', lyrics, style, instrumental, workspace: b.workspace || loadSettings().workspaces[0],
-        params: { bpm, key, timeSig, duration, seed, vocal: b.vocal || 'auto' },
-        auto: { bpm: num(b.bpm, 40, 220) === null, key: !(b.key && b.key !== 'auto'), duration: num(b.duration, 10, 600) === null },
+        type: 'song', title, lyrics, style, instrumental, workspace,
+        params: { bpm, key, timeSig, duration, seed, vocal: cleanVocal(b.vocal) },
+        auto: { bpm: num(b.bpm, 40, 220) === null, key: !cleanKey(b.key), duration: num(b.duration, 10, 600) === null },
       });
       await store.create(meta);
       jobs.enqueueGenerate(meta.id);
@@ -346,19 +401,22 @@ async function handleApi(req, res, url) {
 
   if (seg[1] === 'speech' && m === 'POST') {
     const b = await readJSON(req);
-    const text = String(b.text || '').trim();
+    const text = str(b.text, 20000, true);
     if (!text) return fail(res, 400, '읽을 글을 적어 주세요.');
-    const meta = baseMeta({ type: 'speech', title: String(b.title || '').trim() || text.slice(0, 24), lyrics: text, style: b.mode === 'clone' ? `목소리 복제: ${b.voice}` : (b.instructions || ''), workspace: b.workspace || loadSettings().workspaces[0], params: { mode: b.mode === 'clone' ? 'clone' : 'design', voice: b.voice, instructions: b.instructions, seed: rnd(1, 2 ** 31 - 1) } });
+    const clone = b.mode === 'clone';
+    const voice = clone ? voiceName(b.voice) : undefined, instructions = str(b.instructions, 500);
+    if (clone && (!voice || !fs.existsSync(path.join(VOICES_DIR, voice + '.wav')))) return fail(res, 400, '등록된 목소리를 찾지 못했습니다. 목소리를 먼저 등록해 주세요.');
+    const meta = baseMeta({ type: 'speech', title: cleanTitle(b.title) || str(text, 24), lyrics: text, style: clone ? `목소리 복제: ${voice}` : instructions, workspace: cleanWorkspace(b.workspace), params: { mode: clone ? 'clone' : 'design', voice, instructions, seed: rnd(1, 2 ** 31 - 1) } });
     await store.create(meta);
     jobs.enqueueSimple(meta.id, (models) => synthSpeech(models, meta));
     return sendJSON(res, { songs: [meta] });
   }
   if (seg[1] === 'sound' && m === 'POST') {
     const b = await readJSON(req);
-    const prompt = String(b.prompt || '').trim();
+    const prompt = str(b.prompt, 1000);
     if (!prompt) return fail(res, 400, '어떤 소리인지 적어 주세요.');
     const duration = num(b.duration, 1, 30) ?? 6;
-    const meta = baseMeta({ type: 'sound', title: String(b.title || '').trim() || prompt.slice(0, 24), lyrics: '', style: prompt, workspace: b.workspace || loadSettings().workspaces[0], params: { duration, seed: rnd(1, 2 ** 31 - 1) } });
+    const meta = baseMeta({ type: 'sound', title: cleanTitle(b.title) || prompt.slice(0, 24), lyrics: '', style: prompt, workspace: cleanWorkspace(b.workspace), params: { duration, seed: rnd(1, 2 ** 31 - 1) } });
     await store.create(meta);
     jobs.enqueueSimple(meta.id, async (models) => {
       if (!models.sfx) throw new Error('효과음 모델(Stable Audio)을 찾지 못했습니다.');
@@ -369,54 +427,89 @@ async function handleApi(req, res, url) {
     return sendJSON(res, { songs: [meta] });
   }
 
-  if (seg[1] === 'voices') {
+  if (seg[1] === 'voices' && seg.length === 2) {
     if (m === 'GET') {
       const names = (await fsp.readdir(VOICES_DIR)).filter((f) => f.endsWith('.wav')).map((f) => f.slice(0, -4));
       return sendJSON(res, { voices: names });
     }
     if (m === 'POST') {
-      const name = safeName(url.searchParams.get('name') || '내 목소리');
-      const text = url.searchParams.get('text') || '';
+      const name = voiceName(url.searchParams.get('name')) || '내 목소리';
+      const text = str(url.searchParams.get('text'), 2000, true);
       const buf = await readBody(req, 60 * 1024 * 1024);
-      const tmp = path.join(VOICES_DIR, `.${Date.now()}.upload`);
-      await fsp.writeFile(tmp, buf);
+      if (!buf.length) return fail(res, 400, '목소리 파일이 비어 있습니다.');
+      const tmp = path.join(VOICES_DIR, `.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.upload`);
+      const made = tmp + '.wav';
       const out = path.join(VOICES_DIR, name + '.wav');
+      // 임시 파일로 바꾼 뒤, 온전한 소리일 때만 제자리에 둔다 (잘못된 파일이 목록에 남지 않도록)
       try {
-        if (buf.subarray(0, 4).toString() === 'RIFF') {
-          const w = decodeWav(buf);
-          let mono = resample(toMono(w.channels), w.sampleRate, 24000);
-          if (mono.length > 24000 * 28) mono = mono.subarray(0, 24000 * 28);
-          await fsp.writeFile(out, encodeWav([mono], 24000));
-        } else await runFfmpeg(['-i', tmp, '-t', '28', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', out]);
-      } finally { await fsp.rm(tmp, { force: true }); }
+        let mono = null;
+        // 바로 읽을 수 있는 WAV는 그대로, 아니면(MP3·M4A, 압축된 WAV 등) ffmpeg로 바꿔 읽는다
+        if (buf.subarray(0, 4).toString() === 'RIFF') { try { const w = decodeWav(buf); mono = resample(toMono(w.channels), w.sampleRate, 24000); } catch { mono = null; } }
+        if (!mono) {
+          await fsp.writeFile(tmp, buf);
+          await runFfmpeg(['-i', tmp, '-t', '28', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', made]);
+          mono = decodeWav(await fsp.readFile(made)).channels[0];
+        }
+        if (!mono || mono.length < 24000 * 0.5) throw new Error('short');
+        if (mono.length > 24000 * 28) mono = mono.subarray(0, 24000 * 28);
+        await fsp.writeFile(out, encodeWav([mono], 24000));
+      } catch (e) {
+        return fail(res, 400, e.message === 'short' ? '녹음이 너무 짧습니다. 1초 이상의 목소리를 올려 주세요.' : /ffmpeg가 없어/.test(e.message) ? e.message : '소리 파일을 읽지 못했습니다. WAV나 MP3 같은 소리 파일을 올려 주세요.');
+      } finally { await fsp.rm(tmp, { force: true }); await fsp.rm(made, { force: true }); }
       await fsp.writeFile(path.join(VOICES_DIR, name + '.txt'), text);
       return sendJSON(res, { ok: true, name });
     }
+    if (m === 'DELETE') {
+      // 등록한 목소리 지우기
+      const name = voiceName(url.searchParams.get('name'));
+      const file = name ? path.join(VOICES_DIR, name + '.wav') : '';
+      if (!name || !fs.existsSync(file)) return fail(res, 404, '등록된 목소리를 찾지 못했습니다.');
+      await fsp.rm(file, { force: true });
+      await fsp.rm(path.join(VOICES_DIR, name + '.txt'), { force: true });
+      return sendJSON(res, { ok: true });
+    }
+    return fail(res, 405, '이 주소에서는 쓸 수 없는 요청입니다.');
   }
 
   if (seg[1] === 'upload' && m === 'POST') {
-    const name = url.searchParams.get('name') || '올린 오디오';
+    const name = str(url.searchParams.get('name'), 300) || '올린 오디오';
     const buf = await readBody(req);
+    if (!buf.length) return fail(res, 400, '파일이 비어 있습니다.');
+    const ts = url.searchParams.get('timeSig');
+    const bpm = num(url.searchParams.get('bpm'), 40, 220);
     const meta = baseMeta({
-      type: 'upload', title: safeName(url.searchParams.get('title') || name.replace(/\.[^.]+$/, '')), lyrics: url.searchParams.get('lyrics') || '', style: '직접 올린 오디오', instrumental: url.searchParams.get('instrumental') === '1',
-      workspace: url.searchParams.get('workspace') || loadSettings().workspaces[0], params: { bpm: num(url.searchParams.get('bpm'), 40, 220), key: null, timeSig: url.searchParams.get('timeSig') || '4/4' },
+      type: 'upload', title: safeName(url.searchParams.get('title') || name.replace(/\.[^.]+$/, '')), lyrics: str(url.searchParams.get('lyrics'), 20000, true), style: '직접 올린 오디오', instrumental: flag(url.searchParams.get('instrumental')),
+      workspace: cleanWorkspace(url.searchParams.get('workspace')), params: { bpm: bpm === null ? null : Math.round(bpm), key: null, timeSig: TIME_SIGS.includes(ts) ? ts : 'auto' }, // 박자를 고르지 않으면 들어 보고 정한다
     });
-    await store.create(meta);
+    // 먼저 소리 파일로 읽을 수 있는지 확인한 뒤에 보관함에 넣는다 (읽을 수 없는 파일이 목록에 남지 않도록)
     const dir = store.songDir(meta.id);
+    await fsp.mkdir(dir, { recursive: true });
+    let duration = 0;
     try {
-      if (buf.subarray(0, 4).toString() === 'RIFF') await fsp.writeFile(path.join(dir, 'audio.wav'), buf);
-      else {
-        const tmp = path.join(dir, 'upload' + (path.extname(name) || '.bin'));
+      let wavBuf = buf;
+      let w = null;
+      if (buf.subarray(0, 4).toString() === 'RIFF') { try { w = decodeWav(buf); } catch { w = null; } }
+      if (!w) {
+        // WAV가 아니거나, 이 프로그램이 바로 읽지 못하는 WAV면 ffmpeg로 바꾼다
+        const ext = (path.extname(name).match(/^\.[A-Za-z0-9]{1,5}$/) || ['.bin'])[0];
+        const tmp = path.join(dir, 'upload' + ext);
         await fsp.writeFile(tmp, buf);
-        await runFfmpeg(['-i', tmp, '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', path.join(dir, 'audio.wav')]);
-        await fsp.rm(tmp, { force: true });
+        try { await runFfmpeg(['-i', tmp, '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', path.join(dir, 'converted.wav')]); }
+        finally { await fsp.rm(tmp, { force: true }); }
+        wavBuf = await fsp.readFile(path.join(dir, 'converted.wav'));
+        await fsp.rm(path.join(dir, 'converted.wav'), { force: true });
+        w = decodeWav(wavBuf);
       }
-      const w = decodeWav(await fsp.readFile(path.join(dir, 'audio.wav')));
-      await store.update(meta.id, { status: 'ready', hasAudio: true, duration: w.channels[0].length / w.sampleRate, audioVer: Date.now() });
-      jobs.enqueueTranscribe(meta.id);
+      duration = w.channels[0].length / w.sampleRate;
+      if (!(duration >= 1)) throw bad('소리가 너무 짧습니다. 1초 이상의 파일을 올려 주세요.');
+      if (duration > 1200) throw bad('소리가 너무 깁니다. 20분 이하의 파일을 올려 주세요.');
+      await fsp.writeFile(path.join(dir, 'audio.wav'), wavBuf);
     } catch (e) {
-      await store.update(meta.id, { status: 'error', error: e.message });
+      await fsp.rm(dir, { recursive: true, force: true });
+      return fail(res, 400, e.status === 400 || /ffmpeg가 없어/.test(e.message) ? e.message : '소리 파일을 읽지 못했습니다. WAV나 MP3 같은 소리 파일을 올려 주세요.');
     }
+    await store.create({ ...meta, status: 'ready', hasAudio: true, duration, audioVer: Date.now() });
+    jobs.enqueueTranscribe(meta.id);
     return sendJSON(res, { songs: [store.get(meta.id)] });
   }
 
@@ -429,15 +522,25 @@ async function handleApi(req, res, url) {
       if (m === 'GET') return sendJSON(res, { song, score: await store.readScore(id) });
       if (m === 'PATCH') {
         const b = await readJSON(req);
+        // 바꿀 수 있는 값만, 모양이 맞을 때만 받는다
         const patch = {};
-        for (const k of ['title', 'liked', 'trashed', 'workspace', 'lyrics']) if (k in b) patch[k] = b[k];
-        if (patch.trashed) jobs.cancel(id);
+        if (cleanTitle(b.title)) patch.title = cleanTitle(b.title);
+        if (typeof b.liked === 'boolean') patch.liked = b.liked;
+        if (typeof b.trashed === 'boolean') patch.trashed = b.trashed;
+        if (typeof b.workspace === 'string' && str(b.workspace, 60)) patch.workspace = str(b.workspace, 60);
+        if (typeof b.lyrics === 'string') patch.lyrics = str(b.lyrics, 20000, true);
+        if (patch.trashed) {
+          jobs.cancel(id);
+          // 기다리던 작업은 취소로 끝낸다 (되살렸을 때 "대기 중"으로 멈춰 있지 않도록)
+          if (song.status === 'queued') Object.assign(patch, { status: 'cancelled', error: '취소했습니다.', progress: undefined });
+        }
         await store.update(id, patch);
         if ('title' in patch) { const sc = await store.readScore(id); if (sc) { sc.title = patch.title; await store.writeScore(id, sc); } }
         return sendJSON(res, { song: store.get(id) });
       }
       if (m === 'DELETE') {
         if (!song.trashed) return fail(res, 400, '휴지통에 있는 곡만 완전히 지울 수 있습니다.');
+        jobs.cancel(id);
         await store.remove(id);
         return sendJSON(res, { ok: true });
       }
@@ -449,8 +552,9 @@ async function handleApi(req, res, url) {
     }
     if (seg[3] === 'score') {
       if (seg.length === 4 && m === 'PUT') {
-        const score = await readJSON(req);
-        if (!score || !Array.isArray(score.notes)) return fail(res, 400, '악보 형식이 올바르지 않습니다.');
+        const input = await readJSON(req);
+        if (!Array.isArray(input.notes)) return fail(res, 400, '악보 형식이 올바르지 않습니다.');
+        const score = sanitize(input, await store.readScore(id));
         await store.writeScore(id, score);
         await store.update(id, { hasScore: true, scoreStatus: 'ready', scoreEdited: true, scoreVer: Date.now() });
         return sendJSON(res, { ok: true });
@@ -467,13 +571,19 @@ async function handleApi(req, res, url) {
     if (seg[3] === 'from-score' && m === 'POST') {
       // 이 악보로 곡 만들기: 악보만 있는 항목이면 그 자리에, 이미 곡이 있으면 새 항목으로 만든다
       const b = await readJSON(req);
-      if (b.score && Array.isArray(b.score.notes)) { await store.writeScore(id, b.score); if (song.hasAudio) await store.update(id, { scoreEdited: true, scoreVer: Date.now() }); }
-      const score = await store.readScore(id);
-      if (!score || !(score.notes || []).length) return fail(res, 400, '악보에 음표가 없습니다.');
+      if (b.score && Array.isArray(b.score.notes)) { await store.writeScore(id, sanitize(b.score, await store.readScore(id))); if (song.hasAudio) await store.update(id, { scoreEdited: true, scoreVer: Date.now() }); }
+      const stored = await store.readScore(id);
+      if (!stored || !(stored.notes || []).length) return fail(res, 400, '악보에 음표가 없습니다.');
+      const score = sanitize(stored);
+      if (!score.notes.length) return fail(res, 400, '악보에 음표가 없습니다.');
       const secs = scoreSeconds(score);
       if (secs > 600) return fail(res, 400, '악보가 10분보다 깁니다. 10분 이하로 줄여 주세요.');
       const follow = ['free', 'balanced', 'strict'].includes(b.follow) ? b.follow : 'balanced';
-      const style = typeof b.style === 'string' && b.style.trim() ? b.style.trim() : (song.style || '');
+      const style = str(b.style, 1000) && typeof b.style === 'string' ? str(b.style, 1000) : (song.style || '');
+      // 악기 더하기(편곡): 가락만 있는 악보에 반주 악기를 붙여 안내 음원을 만든다. 전주·후주는 악보에 마디를 더한다
+      const arrOpt = cleanArrange(b.arrange);
+      const withBars = (sc) => (arrOpt && (arrOpt.intro || arrOpt.outro) ? sanitize(withIntroOutro(sc, arrOpt.intro, arrOpt.outro)) : sc);
+      if (arrOpt && scoreSeconds(withBars(score)) > 600) return fail(res, 400, '전주·후주를 더하면 10분보다 길어집니다. 마디 수를 줄여 주세요.');
       // 가사는 악보에 적힌 그대로 (구성 표시는 원래 가사에서 가져온다)
       const lyrics = song.instrumental ? '' : (lyricsFromScore(score, song.lyrics) || song.lyrics || '');
       const count = Math.max(1, Math.min(4, num(b.count, 1, 4) ?? 1));
@@ -481,29 +591,61 @@ async function handleApi(req, res, url) {
       for (let i = 0; i < count; i++) {
         const seed = rnd(1, 2 ** 31 - 1);
         const params = { ...(song.params || {}), bpm: score.bpm, timeSig: `${score.timeSig[0]}/${score.timeSig[1]}`, key: `${score.key.name.replace(/m$/, '')} ${score.key.mode}`, duration: Math.round(secs), seed };
+        const fromScore = { source: id, follow, ...(arrOpt ? { arrange: arrOpt } : {}) };
         if (i === 0 && !song.hasAudio && (song.status === 'draft' || song.status === 'error' || song.status === 'cancelled')) {
-          await store.update(id, { status: 'queued', error: undefined, style, lyrics, params, fromScore: { source: id, follow } });
+          // 같은 항목에서 다시 만들 때 전주가 두 번 붙지 않도록, 전주·후주는 한 번만 악보에 더한다
+          if (arrOpt && (arrOpt.intro || arrOpt.outro) && !song.introAdded) { await store.writeScore(id, withBars(score)); await store.update(id, { introAdded: { intro: arrOpt.intro, outro: arrOpt.outro }, scoreVer: Date.now() }); }
+          else if (fromScore.arrange && song.introAdded) fromScore.arrange = { ...arrOpt, intro: song.introAdded.intro, outro: song.introAdded.outro };
+          await store.update(id, { status: 'queued', error: undefined, style, lyrics, params, fromScore });
           jobs.enqueueGenerate(id);
           made.push(store.get(id));
         } else {
           const meta = baseMeta({
             type: 'song', title: song.title, lyrics, style, instrumental: !!song.instrumental, workspace: song.workspace || loadSettings().workspaces[0],
-            params, scoreFirst: true, hasScore: true, scoreStatus: 'ready', scoreVer: Date.now(), fromScore: { source: id, follow },
+            params, scoreFirst: true, hasScore: true, scoreStatus: 'ready', scoreVer: Date.now(), fromScore,
+            ...(arrOpt && (arrOpt.intro || arrOpt.outro) ? { introAdded: { intro: arrOpt.intro, outro: arrOpt.outro } } : {}),
           });
           await store.create(meta);
-          await store.writeScore(meta.id, score, true);
+          await store.writeScore(meta.id, withBars(score), true);
           jobs.enqueueGenerate(meta.id);
           made.push(meta);
         }
       }
       return sendJSON(res, { songs: made });
     }
+    if (seg[3] === 'arrange' && m === 'POST') {
+      // 편곡 미리 듣기(WAV) 또는 악기별 MIDI: 곡을 만들기 전에 더할 악기를 들어 보고 고른다. 저장하지 않는다
+      const b = await readJSON(req);
+      const stored = await store.readScore(id);
+      const given = b.score && Array.isArray(b.score.notes) ? sanitize(b.score, stored) : stored && sanitize(stored);
+      if (!given || !given.notes.length) return fail(res, 400, '악보에 음표가 없습니다.');
+      const opt = cleanArrange(b.arrange) || cleanArrange({});
+      const already = song.introAdded && !song.hasAudio; // 이미 전주가 붙은 악보
+      let sc = !already && (opt.intro || opt.outro) ? sanitize(withIntroOutro(given, opt.intro, opt.outro)) : given;
+      if (scoreSeconds(sc) > 600) return fail(res, 400, '악보가 10분보다 깁니다.');
+      const arr = arrange(sc, { style: opt.style, instruments: opt.instruments, fullness: opt.fullness, styleText: typeof b.style === 'string' ? b.style : song.style, introBars: already ? song.introAdded.intro : opt.intro, seed: 1 });
+      if (arr.swing && !sc.swing) sc = { ...sc, swing: { unit: 8, ratio: 0.667 } };
+      const info = encodeURIComponent(JSON.stringify({ style: arr.style, instruments: arr.instruments, bars: sc.bars }));
+      if (b.format === 'mid') {
+        const mid = Buffer.from(arrangementMidi(sc, arr));
+        res.writeHead(200, { 'content-type': 'audio/midi', 'content-length': mid.length, 'cache-control': 'no-store', 'x-arrange': info });
+        return res.end(mid);
+      }
+      // 미리 듣기는 앞부분만(기본 40초): 긴 곡도 곧바로 들을 수 있게
+      const maxSec = Math.max(10, Math.min(600, num(b.seconds, 10, 600) ?? 40));
+      const total = scoreSeconds(sc);
+      const g = guideWav(sc, { instrumental: !!song.instrumental, arr, accDb: -8, minSec: 1, maxSec: Math.min(total, maxSec) });
+      res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': g.wav.length, 'cache-control': 'no-store', 'x-arrange': info });
+      return res.end(g.wav);
+    }
     if (seg[3] === 'verify' && m === 'POST') {
       // 지금 악보(고친 내용 포함)를 연주해 원곡과 견준다
       if (!song.hasAudio) return fail(res, 400, '아직 오디오가 없습니다.');
-      const b = await readJSON(req).catch(() => ({}));
-      const score = b && b.score && Array.isArray(b.score.notes) ? b.score : await store.readScore(id);
-      if (!score) return fail(res, 400, '악보가 없습니다.');
+      const b = await readJSON(req);
+      const stored = await store.readScore(id);
+      const given = b.score && Array.isArray(b.score.notes) ? b.score : stored;
+      if (!given) return fail(res, 400, '악보가 없습니다.');
+      const score = sanitize(given, stored);
       const dir = store.songDir(id);
       if (!fs.existsSync(path.join(dir, 'vocals.wav'))) return fail(res, 400, '보컬 파일이 없습니다. 먼저 「원곡에서 다시 받아 적기」를 해 주세요.');
       const track = await loadTrack(dir);
@@ -514,22 +656,26 @@ async function handleApi(req, res, url) {
     if (seg[3] === 'transcribe' && m === 'POST') {
       const b = await readJSON(req);
       if (!song.hasAudio) return fail(res, 400, '아직 오디오가 없습니다.');
-      if (typeof b.lyrics === 'string') await store.update(id, { lyrics: b.lyrics });
+      if (['queued', 'working'].includes(song.scoreStatus)) return fail(res, 409, '이미 악보를 만드는 중입니다. 끝난 뒤 다시 해 주세요.');
+      if (typeof b.lyrics === 'string') await store.update(id, { lyrics: str(b.lyrics, 20000, true) });
       const params = { ...(song.params || {}) };
-      if (b.timeSig) params.timeSig = b.timeSig;
-      if (num(b.bpm, 40, 220) !== null) params.bpm = num(b.bpm, 40, 220);
+      if (TIME_SIGS.includes(b.timeSig) || b.timeSig === 'auto') params.timeSig = b.timeSig;
+      if (num(b.bpm, 40, 220) !== null) params.bpm = Math.round(num(b.bpm, 40, 220));
       await store.update(id, { params });
-      jobs.enqueueTranscribe(id, { grid: b.grid || 'auto', reuseVocals: !b.redoVocals });
+      jobs.enqueueTranscribe(id, { grid: ['auto', '16', '8'].includes(String(b.grid)) ? String(b.grid) : 'auto', reuseVocals: !flag(b.redoVocals), swing: b.swing === 'off' ? false : undefined });
       return sendJSON(res, { ok: true });
     }
     if (seg[3] === 'cover' && m === 'POST') {
       const b = await readJSON(req);
       const models = await mlx.pickModels();
-      const desc = b.prompt || `노래 제목: ${song.title}\n스타일: ${song.style || ''}`;
+      if (song.coverStatus === 'working') return fail(res, 409, '이미 커버 이미지를 만드는 중입니다.');
+      const desc = str(b.prompt, 1000) || `노래 제목: ${song.title}\n스타일: ${song.style || ''}`;
       await store.update(id, { coverStatus: 'working', coverError: undefined }, false);
       (async () => {
-        const en = await jobs.translateStyle(desc, models.chat, 'image');
-        jobs.enqueueCover(id, `album cover artwork, ${en}, highly detailed, beautiful composition, no text, no letters, no watermark`);
+        try {
+          const en = await jobs.translateStyle(desc, models.chat, 'image');
+          jobs.enqueueCover(id, `album cover artwork, ${en}, highly detailed, beautiful composition, no text, no letters, no watermark`);
+        } catch (e) { await store.update(id, { coverStatus: undefined, coverError: mlx.friendly(e) }); }
       })();
       return sendJSON(res, { ok: true });
     }
@@ -539,9 +685,11 @@ async function handleApi(req, res, url) {
 
 async function handleMedia(req, res, url) {
   const seg = url.pathname.split('/').filter(Boolean); // media/:id/:file
-  const song = store.get(seg[1]);
+  if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, '이 주소는 읽기만 할 수 있습니다.');
+  const song = seg.length === 3 ? store.get(seg[1]) : null;
   if (!song) return fail(res, 404, '곡을 찾을 수 없습니다.');
   const file = seg[2];
+  const has = (f) => fs.existsSync(path.join(store.songDir(song.id), f));
   const dl = url.searchParams.get('dl') === '1';
   const dir = store.songDir(song.id);
   const title = safeName(song.title);
@@ -550,30 +698,49 @@ async function handleMedia(req, res, url) {
   if (file === 'guide.wav') return sendFile(req, res, path.join(dir, 'guide.wav'), { download: dl && `${title} (안내 음원).wav` });
   if (file === 'verify.wav') return sendFile(req, res, path.join(dir, 'verify.wav'), { download: dl && `${title} (원곡-악보 비교).wav` });
   if (file === 'cover.png') return sendFile(req, res, path.join(dir, 'cover.png'), { download: dl && `${title} (커버).png` });
-  if (file === 'inst.wav') return sendFile(req, res, await ensureInst(song.id), { download: dl && `${title} (반주).wav` });
-  if (file === 'audio.mp3') return sendFile(req, res, await ensureMp3(song.id), { download: dl && `${title}.mp3` });
+  if (file === 'inst.wav') {
+    if (!has('audio.wav') || !has('vocals.wav')) return fail(res, 404, '반주 파일이 없습니다. 악보를 만들면(보컬 분리) 들을 수 있습니다.');
+    return sendFile(req, res, await ensureInst(song.id), { download: dl && `${title} (반주).wav` });
+  }
+  if (file === 'audio.mp3') {
+    if (!has('audio.wav')) return fail(res, 404, '파일이 없습니다');
+    if (!FFMPEG) return fail(res, 501, 'ffmpeg가 없어 MP3로 바꿀 수 없습니다. WAV로 받아 주세요.');
+    return sendFile(req, res, await ensureMp3(song.id), { download: dl && `${title}.mp3` });
+  }
   return fail(res, 404, '파일이 없습니다');
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
+// 오디오를 올릴 때 가사를 주소에 실어 보낸다. 기본 한도(16KB)로는 긴 가사(한글 2,300자쯤부터)가 잘려 연결이 끊기므로 넉넉히 늘린다.
+const server = http.createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return fail(res, 400, '주소가 올바르지 않습니다.'); }
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
-    if (url.pathname.startsWith('/media/')) return await handleMedia(req, res, url);
-    let rel = decodeURIComponent(url.pathname);
+    if (url.pathname === '/media' || url.pathname.startsWith('/media/')) return await handleMedia(req, res, url);
+    if (url.pathname === '/api') return fail(res, 404, '알 수 없는 요청입니다.');
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, '이 주소는 읽기만 할 수 있습니다.');
+    let rel;
+    try { rel = decodeURIComponent(url.pathname); } catch { return fail(res, 400, '주소가 올바르지 않습니다.'); }
+    if (rel.includes('\0')) return fail(res, 400, '주소가 올바르지 않습니다.');
     if (rel === '/') rel = '/index.html';
     const file = path.normalize(path.join(WEB_DIR, rel));
-    if (!file.startsWith(WEB_DIR)) return fail(res, 403, '접근할 수 없습니다');
+    if (file !== WEB_DIR && !file.startsWith(WEB_DIR + path.sep)) return fail(res, 403, '접근할 수 없습니다');
     return sendFile(req, res, file);
   } catch (e) {
-    console.error('[요청 오류]', req.method, url.pathname, e);
-    if (!res.headersSent) fail(res, 500, e.message || '서버 오류');
+    // 보낸 쪽 잘못(400번대)은 그대로 알리고, 그 밖의 오류는 기록을 남긴다
+    const status = e && e.status >= 400 && e.status < 500 ? e.status : e && e.message === '파일이 너무 큽니다' ? 413 : 500;
+    if (status === 500) console.error('[요청 오류]', req.method, url.pathname, e);
+    if (!res.headersSent) fail(res, status, status === 500 ? '서버에서 처리하지 못했습니다: ' + mlx.friendly(e) : e.message);
     else res.end();
   }
 });
+// 어디선가 놓친 오류 때문에 프로그램 전체가 꺼지지 않도록 한다 (기록만 남기고 계속 돈다)
+process.on('uncaughtException', (e) => { if (e && e.code === 'EADDRINUSE') return; console.error('[놓친 오류]', e); });
+process.on('unhandledRejection', (e) => { console.error('[놓친 오류]', e); });
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') { console.log(`이미 실행 중입니다: http://localhost:${PORT}`); process.exit(0); }
-  throw e;
+  console.error('[서버 시작 오류]', e);
+  process.exit(1);
 });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`송작가 실행 중: http://localhost:${PORT}`);

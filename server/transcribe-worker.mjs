@@ -1,7 +1,17 @@
-// 악보 받아쓰기를 별도 스레드에서 실행 (서버가 멈추지 않도록)
-import { parentPort, workerData } from 'node:worker_threads';
+// 악보 받아 적기·악보 대조를 서버와 다른 프로그램에서 돌린다.
+// 서버가 멈추지 않게 하고, 끝나면 이 프로그램이 닫히면서 쓰던 메모리(모델·작업 공간)를 모두 돌려준다.
 import { transcribe } from './transcribe.mjs';
 import { checkAgainstScore } from './follow.mjs';
+
+if (!process.send) { console.error('이 파일은 송작가 서버가 띄웁니다.'); process.exit(2); }
+// 서버가 먼저 꺼지면 혼자 남아 돌지 않는다
+process.on('disconnect', () => process.exit(0));
+const post = (m) => new Promise((r) => { try { process.send(m, () => r()); } catch { r(); } });
+
+const workerData = await new Promise((resolve) => {
+  process.once('message', (m) => resolve(m.workerData));
+  process.send({ type: 'ready' });
+});
 
 let last = 0;
 try {
@@ -11,10 +21,11 @@ try {
       const now = Date.now();
       if (now - last < 400 && ratio < 1) return;
       last = now;
-      parentPort.postMessage({ type: 'progress', stage, ratio });
+      post({ type: 'progress', stage, ratio });
     },
   });
-  parentPort.postMessage({ type: 'done', result });
+  await post({ type: 'done', result });
 } catch (e) {
-  parentPort.postMessage({ type: 'error', message: e?.message || String(e) });
+  await post({ type: 'error', message: e?.message || String(e) });
 }
+process.exit(0);

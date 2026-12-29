@@ -2,6 +2,15 @@
 import http from 'node:http';
 import { MLX_BASE, loadSettings } from './config.mjs';
 
+/** 연결이 끊겼을 때 나오는 영문 오류(ECONNREFUSED, socket hang up, fetch failed …)를 알아듣기 쉬운 말로 바꾼다 */
+export function friendly(e) {
+  const raw = String(e?.message || e || '');
+  const code = String(e?.code || e?.cause?.code || '');
+  if (/^(ECONNREFUSED|ECONNRESET|EPIPE|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/.test(code) || /ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|fetch failed|^aborted$|other side closed/i.test(raw))
+    return '모델 서버(MLX-Serve)와 연결이 끊겼습니다. MLX-Serve가 켜져 있는지 확인하고 다시 해 주세요.';
+  return raw || '알 수 없는 오류';
+}
+
 function rawRequest(method, urlStr, { headers = {}, body = null, timeoutMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -34,6 +43,9 @@ export async function getJSON(pathname, timeoutMs = 8000) {
   return JSON.parse(buf.toString('utf8'));
 }
 
+/** 메모리가 모자랄 때 다시 해 보기 전에 기다리는 시간(ms). 모두 합쳐 2분쯤: 방금 끝난 작업이 쓰던 메모리가 풀리는 데 걸리는 시간 */
+const MEM_WAITS = [0, 5000, 10000, 15000, 20000, 30000, 40000];
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const isMemoryError = (e) => e && [400, 500, 503].includes(e.status) && /not enough|out of memory|GPU memory|resident|evict/i.test(e.message || '');
 
 /** 메모리가 모자랄 때: 지금 쓸 모델 말고 올라와 있는 모델을 모두 내린다 */
@@ -73,7 +85,7 @@ export async function loadModelDir(dir) {
 
 /** 메모리 부족 오류를 알아듣기 쉬운 말로 바꾼다 */
 export function memoryError(e) {
-  const err = new Error('메모리가 모자라 모델을 올리지 못했습니다. MLX-Serve에서 다른 모델(대화·그림·영상 등)을 쓰고 있다면 끝난 뒤, 또는 MLX-Serve 메뉴에서 그 모델을 내린 뒤 다시 만들어 주세요.');
+  const err = new Error('메모리가 모자라 모델을 올리지 못했습니다. 다른 무거운 앱을 닫거나, MLX-Serve에서 다른 모델(대화·그림·영상 등)을 쓰고 있다면 끝난 뒤(또는 MLX-Serve 메뉴에서 그 모델을 내린 뒤) 다시 해 주세요.');
   err.status = e?.status; err.cause = e;
   return err;
 }
@@ -83,9 +95,10 @@ export async function postForBuffer(pathname, obj, timeoutMs = 0) {
   for (let attempt = 0; ; attempt++) {
     try { return await postOnce(pathname, obj, timeoutMs); }
     catch (e) {
-      if (!isMemoryError(e) || attempt >= 6) throw e;
+      if (!isMemoryError(e)) throw e;
+      if (attempt >= MEM_WAITS.length) throw memoryError(e);
       await freeMemory(obj && obj.model);
-      if (attempt >= 1) await new Promise((r) => setTimeout(r, 15000));
+      await wait(MEM_WAITS[attempt]);
     }
   }
 }
@@ -102,9 +115,12 @@ export function postSSE(pathname, obj, onEvent) {
       if (aborted) req.destroy();
       if (res.statusCode < 400) break;
       const err = errorFrom(res.statusCode, await readAll(res));
-      if (!isMemoryError(err) || attempt >= 6 || aborted) throw err;
+      if (!isMemoryError(err) || aborted) throw err;
+      if (attempt >= MEM_WAITS.length) throw memoryError(err);
       await freeMemory(obj && obj.model);
-      if (attempt >= 1) await new Promise((r) => setTimeout(r, 15000));
+      // 기다리는 동안 취소하면 곧바로 그만둔다
+      for (let waited = 0; waited < MEM_WAITS[attempt] && !aborted; waited += 500) await wait(500);
+      if (aborted) throw new Error('취소됨');
     }
     let parts = [], prevNL = false;
     const emit = (buf) => {

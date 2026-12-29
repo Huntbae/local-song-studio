@@ -8,6 +8,8 @@ import { segmentNotes, roundPitches, fixOctaves, mergeSame, mergeOrnaments, snap
 import { trackPitchRMVPE } from './dsp/rmvpe.mjs';
 import { decodeGrid, tuningOf, FINE } from './dsp/gridnotes.mjs';
 import { syncLyrics, unitTimes } from './dsp/lyricsync.mjs';
+import { beatPhaseHist, classifyFeel, beatAlternation, subdivideBeats } from './dsp/meter.mjs';
+import { swingWarp, swingUnwarp } from '../web/score-core.js';
 import { alignLyricsAudio } from './dsp/align.mjs';
 import { verifyScore, saveTrack } from './verify.mjs';
 import {
@@ -119,7 +121,7 @@ async function runASR({ mlxBase, asrModel, voc16, language, prompt, onProgress =
   return { words, text: words.map((w) => w.word).join(' ') };
 }
 
-function quantize(notes, tickOf, grid, tickSec) {
+function quantize(notes, tickOf, grid, tickSec, keepUi = false) {
   const fillSec = Math.min(0.3, 1.6 * tickSec);
   const out = [];
   for (const n of notes) {
@@ -137,13 +139,13 @@ function quantize(notes, tickOf, grid, tickSec) {
       } else {
         if (rawLen > prev.rawLen) { prev.p = n.p; prev.rawLen = rawLen; }
         prev.d = Math.max(prev.d, b - prev.t);
-        if (n.l) { prev.l = (prev.l || '') + n.l; prev.h = n.h; }
+        if (n.l) { if (keepUi && prev.l && n.ui !== undefined) prev.um = [...(prev.um || []), n.ui, ...(n.um || [])]; else if (keepUi && !prev.l) { prev.ui = n.ui; prev.um = n.um; } prev.l = (prev.l || '') + n.l; prev.h = n.h; }
         if (n.sec && !prev.sec) prev.sec = n.sec;
         continue;
       }
     }
     if (prev && a < prev.t + prev.d) prev.d = a - prev.t;
-    out.push({ t: a, d: b - a, p: n.p, l: n.l, h: n.h, sec: n.sec, rawLen, offSec: n.off, onSec: n.on });
+    out.push({ t: a, d: b - a, p: n.p, l: n.l, h: n.h, sec: n.sec, rawLen, offSec: n.off, onSec: n.on, ui: n.ui, um: n.um });
   }
   // 짧은 틈(자음·숨)은 앞 음을 늘여 메운다. 노래 악보에서는 짧은 쉼표를 적지 않는 것이 보통이다
   for (let i = 0; i < out.length; i++) {
@@ -159,8 +161,40 @@ function quantize(notes, tickOf, grid, tickSec) {
     if (n.l) o.l = n.l;
     if (n.h && n.l) o.h = true;
     if (n.sec) o.sec = n.sec;
+    if (keepUi && n.ui !== undefined && n.l) { o.ui = n.ui; if (n.um && n.um.length) o.um = n.um; } // 시험용: 가사 단위 번호
     return o;
   });
+}
+
+/**
+ * 음표마다 그 구간에서 실제로 부른 음(중앙값)과 견주어, 반음 넘게 다르면 부른 음으로 고친다.
+ * 가사에 맞춰 긴 음표를 나누면 나뉜 조각이 원래 음을 그대로 물려받는데, 조각마다 부른 음이 다를 수 있기 때문이다.
+ * 두 음 사이 한가운데(±0.15)로 불러 어느 쪽인지 애매하면 조 안의 음을 고른다.
+ */
+function refinePitches(notes, track, secOfTick, tuning, scale) {
+  const { midi, hopSec } = track;
+  const inKey = (p) => !scale || scale.includes(((p % 12) + 12) % 12);
+  let changed = 0;
+  for (const n of notes) {
+    const a = Math.max(0, Math.round(secOfTick(n.t) / hopSec)), b = Math.min(midi.length, Math.round(secOfTick(n.t + n.d) / hopSec));
+    const v = [];
+    for (let i = a; i < b; i++) if (midi[i] === midi[i]) v.push(midi[i] - tuning);
+    if (v.length < Math.max(3, 0.3 * (b - a))) continue; // 노래가 거의 없는 자리는 건드리지 않는다
+    v.sort((x, y) => x - y);
+    const m = v[v.length >> 1];
+    if (Math.abs(m - n.p) <= 0.5) continue;
+    let q = Math.round(m);
+    if (Math.abs(m - q) > 0.35) { const lo = Math.floor(m), hi = lo + 1; if (inKey(lo) !== inKey(hi)) q = inKey(lo) ? lo : hi; }
+    if (q !== n.p) { n.p = q; changed++; }
+  }
+  // 고친 뒤 같은 음이 이어지고 뒤 음표에 가사가 없으면 하나로 잇는다
+  const out = [];
+  for (const n of notes) {
+    const prev = out[out.length - 1];
+    if (prev && !n.l && !n.sec && prev.p === n.p && prev.t + prev.d === n.t && changed) { prev.d += n.d; continue; }
+    out.push(n);
+  }
+  return { notes: out, changed };
 }
 
 /**
@@ -180,7 +214,9 @@ function quantize(notes, tickOf, grid, tickSec) {
  */
 export async function transcribe(o) {
   const progress = o.onProgress || (() => {});
-  const ts = parseTimeSig(o.timeSig);
+  // 박자를 알려 주지 않았으면(또는 'auto') 들어 보고 정한다
+  const autoMeter = !o.timeSig || o.timeSig === 'auto';
+  let ts = parseTimeSig(autoMeter ? '4/4' : o.timeSig);
   progress('load', 0.01);
   const wav = await readWav(o.audioPath);
   const sr0 = wav.sampleRate;
@@ -215,15 +251,36 @@ export async function transcribe(o) {
   const tempo = estimateTempo(env, fps, o.bpm || null);
   const rawBeats = trackBeats(env, fps, tempo.period);
   const ext = extendBeats(rawBeats, duration, tempo.period / fps);
-  const beats = ext.beats;
+  let beats = ext.beats, periodSec = ext.period;
+  // 2-1) 리듬 느낌: 박 안에서 소리가 시작하는 자리를 보고 스윙·3분할을 가린다
+  let swing = null, feel = { feel: 'straight', ratio: 0.5 }, meterNote = '', swingFrom = '';
+  if (!ts.compound && !o._noFeel) {
+    const inSong = (bs) => bs.filter((b) => b >= 0 && b <= duration);
+    feel = classifyFeel(beatPhaseHist(env, fps, inSong(beats)));
+    if (feel.feel === 'swing16' && 60 / periodSec < 88 && !o.bpm) {
+      // 느린 박에 16분 스윙으로 들리면, 실제로는 두 배 빠른 셔플(8분 스윙)이다
+      const two = subdivideBeats(beats, 2), f2 = classifyFeel(beatPhaseHist(env, fps, inSong(two)));
+      if (f2.feel === 'swing8') { beats = two; periodSec /= 2; feel = f2; }
+    }
+    if (feel.feel === 'triple') {
+      if (autoMeter) {
+        // 박이 셋으로 나뉜다: 강–약 두 박이 번갈아 나오면 6/8, 아니면 한 마디가 한 박으로 들리는 빠른 3/4
+        const alt = beatAlternation(low, fps, inSong(beats));
+        if (alt.ac2 - alt.ac1 > 0.15) { ts = parseTimeSig('6/8'); meterNote = '6/8'; }
+        else { ts = parseTimeSig('3/4'); beats = subdivideBeats(beats, 3); periodSec /= 3; meterNote = '3/4'; }
+      } else swing = { unit: 8, ratio: 0.667 };
+    } else if (feel.feel === 'swing8') swing = { unit: 8, ratio: +feel.ratio.toFixed(3) };
+    else if (feel.feel === 'swing16') swing = { unit: 16, ratio: +feel.ratio.toFixed(3) };
+    if (o.swing === false) swing = null;
+  }
   const beatPos = makeBeatMapper(beats);
-  const bpmMeasured = 60 / ext.period;
+  const bpmMeasured = 60 / periodSec;
+  const SW = { tpb: 4, swing }, warp = swing ? (p) => swingWarp(SW, p) : (p) => p, unwarp = swing ? (p) => swingUnwarp(SW, p) : (p) => p;
 
   // 3) 화음용 크로마와 첫 박(마디 시작) 추정
   progress('chords', 0.72);
   const chroma = beatChroma(inst22, 22050, beats);
   const nB = chroma.mid.length;
-  const B = ts.beatsPerBar;
   const nov = new Float32Array(nB), lowOn = new Float32Array(nB);
   const cosd = (a, b) => { let d = 0, x = 0, y = 0; for (let i = 0; i < 12; i++) { d += a[i] * b[i]; x += a[i] * a[i]; y += b[i] * b[i]; } return x && y ? d / Math.sqrt(x * y) : 1; };
   for (let b = 2; b < nB - 1; b++) {
@@ -237,15 +294,25 @@ export async function transcribe(o) {
   }
   const z = (arr) => { let m = 0, s = 0; for (const v of arr) m += v; m /= arr.length || 1; for (const v of arr) s += (v - m) ** 2; s = Math.sqrt(s / (arr.length || 1)) || 1; return arr.map((v) => (v - m) / s); };
   const zn = z(nov), zl = z(lowOn);
-  let downbeat = 0, bestPhase = -Infinity;
-  const phaseScores = [];
-  for (let ph = 0; ph < B; ph++) {
-    let s = 0, c = 0;
-    for (let b = ph; b < nB; b += B) { if (beats[b] < 0 || beats[b] > duration) continue; s += zn[b] + 0.5 * zl[b]; c++; }
-    s = c ? s / c : -Infinity;
-    phaseScores.push(+s.toFixed(3));
-    if (s > bestPhase) { bestPhase = s; downbeat = ph; }
+  // 마디의 첫 박 찾기: 화음이 바뀌고 저음이 울리는 박이 마디 첫 박이다
+  const scanBar = (Bc) => {
+    let db = 0, best = -Infinity, sum = 0; const scores = [];
+    for (let ph = 0; ph < Bc; ph++) {
+      let s = 0, c = 0;
+      for (let b = ph; b < nB; b += Bc) { if (beats[b] < 0 || beats[b] > duration) continue; s += zn[b] + 0.5 * zl[b]; c++; }
+      s = c ? s / c : -Infinity;
+      scores.push(+s.toFixed(3)); sum += s;
+      if (s > best) { best = s; db = ph; }
+    }
+    return { downbeat: db, scores, contrast: best - sum / Bc };
+  };
+  if (autoMeter && !meterNote && !o._noFeel) {
+    // 3박인지 4박인지: 첫 박이 세 박마다 뚜렷이 돌아올 때만 3/4로 본다(애매하면 4/4)
+    const c4 = scanBar(4), c3 = scanBar(3);
+    if (c3.contrast > 0.2 && c3.contrast > 1.5 * c4.contrast) { ts = parseTimeSig('3/4'); meterNote = '3/4'; }
   }
+  const B = ts.beatsPerBar;
+  const { downbeat, scores: phaseScores } = scanBar(B);
   // 악보의 첫 마디 시작: 소리가 처음 나는 때 직전(또는 바로 그 자리)의 첫 박
   let firstSound = 0;
   {
@@ -259,10 +326,10 @@ export async function transcribe(o) {
     }
   }
   let i0 = downbeat;
-  const eps = 0.25 * ext.period;
+  const eps = 0.25 * periodSec;
   for (let b = downbeat; b < beats.length; b += B) { if (beats[b] <= firstSound + eps) i0 = b; else break; }
   while (beats[i0] > firstSound + eps && i0 - B >= 0) i0 -= B;
-  const tickOf = (t) => (beatPos(t) - i0) * ts.tpb;
+  const tickOf = (t) => unwarp(beatPos(t) - i0) * ts.tpb;
 
   // 4) 선율
   progress('pitch', 0.78);
@@ -275,7 +342,7 @@ export async function transcribe(o) {
   if (vocalRatio > 0.08) {
     // 노래 전용 음높이 모델이 있으면 그것을 쓰고, 없으면 기본 방식(YIN)으로 추적한다
     if (o.pitchModelPath && !o._yin) {
-      try { track = await trackPitchRMVPE(voc16, o.pitchModelPath); pitchModel = 'rmvpe'; } catch (e) { track = null; }
+      try { track = o._track || await trackPitchRMVPE(voc16, o.pitchModelPath); pitchModel = 'rmvpe'; } catch (e) { track = null; }
     }
     if (!track) track = trackPitchMono(voc16, 16000);
     let voicedSec = 0;
@@ -285,7 +352,7 @@ export async function transcribe(o) {
   const tickSec = 60 / bpmMeasured / ts.tpb;
   let grid = o.grid === '8' ? 2 : o.grid === '16' ? 1 : tickSec < 0.105 ? 2 : 1;
   const secOfTick = (k) => {
-    const pos = i0 + k / ts.tpb, last = beats.length - 1;
+    const pos = i0 + warp(k / ts.tpb), last = beats.length - 1;
     if (pos <= 0) return beats[0] + pos * (beats[1] - beats[0]);
     if (pos >= last) return beats[last] + (pos - last) * (beats[last] - beats[last - 1]);
     const i = Math.floor(pos);
@@ -307,15 +374,36 @@ export async function transcribe(o) {
     if (key.mode === 'minor') scale.push((key.tonic + 11) % 12);
     return { key, scale };
   };
-  let rawNotes, key, tuning = 0, gridNotes = null;
+  let rawNotes, key, tuning = 0, gridNotes = null, scaleUsed = null;
   if (track) {
     // 격자마다 실제 노래와 가장 많이 겹치는 음을 고른다
     tuning = tuningOf(track);
     const nTicks = Math.max(1, Math.ceil(tickOf(duration)));
     const toRaw = (list) => list.map((n) => ({ on: secOfTick(n.t), off: secOfTick(n.t + n.d), p: n.p }));
+    // 스윙의 깊이는 가수가 실제로 부른 자리로 정한다: 반주가 깊게 흔들어도 노래는 보통 더 얕게 흔든다.
+    // 후보 비율마다 격자를 다시 놓아 보고, 받아 적은 음이 실제 음높이와 가장 오래 겹치는 비율을 고른다(반주에서 잰 값과 비슷하면 그 값을 둔다)
+    if (swing && !o._swingFixed) {
+      const fit = (r) => {
+        swing.ratio = r;
+        const ns = toRaw(decodeGrid(track, { secOfTick, nTicks, tuning, grid }));
+        let ok = 0, j = 0;
+        for (let i = 0; i < track.midi.length; i++) {
+          const m = track.midi[i]; if (m !== m) continue;
+          const t = i * track.hopSec;
+          while (j < ns.length && ns[j].off <= t) j++;
+          if (j < ns.length && ns[j].on <= t && Math.abs(m - tuning - ns[j].p) <= 0.5) ok++;
+        }
+        return ok;
+      };
+      const r0 = swing.ratio;
+      let best = r0, bestFit = fit(r0) * 1.003; // 조금 나은 정도로는 바꾸지 않는다
+      for (let r = 0.54; r <= 0.721; r += 0.02) { const v = fit(+r.toFixed(2)); if (v > bestFit) { bestFit = v; best = +r.toFixed(2); } }
+      swing.ratio = best;
+      swingFrom = best === r0 ? 'band' : 'voice';
+    }
     const first = toRaw(decodeGrid(track, { secOfTick, nTicks, tuning, grid }));
     const kf = keyFrom(first);
-    key = kf.key;
+    key = kf.key; scaleUsed = kf.scale;
     // 기본은 정박 우선. '16'(들리는 그대로)을 고르면 16분 자리도 자유롭게 쓴다
     gridNotes = decodeGrid(track, { secOfTick, nTicks, tuning, grid, scale: kf.scale, tpb: ts.tpb, ...(o.grid === '16' ? FINE : {}), ...(o._decode || {}) });
     rawNotes = toRaw(gridNotes);
@@ -335,27 +423,29 @@ export async function transcribe(o) {
   if (source === 'vocal') {
     progress('lyrics', 0.88);
     const units = parseLyrics(o.lyrics || '');
-    // 5-1) 가사 강제 정렬: 입력한 가사를 기준으로 음절마다 불린 시각을 찾는다 (받아쓰기에 의존하지 않는다)
-    let fa = null;
-    if (units.length && gridNotes && o.alignModelPath && !o._noAlign) {
-      try {
-        fa = await alignLyricsAudio(voc16, units, o.alignModelPath, { track, onProgress: (r) => progress('lyrics', 0.88 + 0.03 * r) });
-        const found = fa.times.filter((x) => x.t !== null).length;
-        if (found < units.length * 0.4 || fa.meanScore < -5) fa = null; // 가사와 노래가 너무 다르다
-      } catch (e) { fa = null; }
-    }
-    // 5-2) 받아쓰기: 가사를 입력하지 않았을 때의 가사, 그리고 정렬이 놓친 줄을 보완하는 데 쓴다
+    // 5-1) 받아쓰기: 가사를 입력하지 않았을 때의 가사가 되고, 입력한 가사를 맞출 때는 "이 말이 대략 언제 들렸는가"의 길잡이가 된다
     let asr = null, asrErr = null;
     try {
       if (o._noAsr) throw new Error('시험: 받아쓰기 생략');
       const lang = o.language || detectLanguage(o.lyrics) || undefined;
       const plain = String(o.lyrics || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1500);
       asr = o._words ? { words: o._words, text: o._words.map((w) => w.word).join(' ') }
-        : await runASR({ mlxBase: o.mlxBase, asrModel: o.asrModel, voc16, language: lang, prompt: plain || undefined, onProgress: (r) => progress('lyrics', 0.91 + 0.04 * r) });
+        : await runASR({ mlxBase: o.mlxBase, asrModel: o.asrModel, voc16, language: lang, prompt: plain || undefined, onProgress: (r) => progress('lyrics', 0.88 + 0.04 * r) });
       asrText = asr.text;
       asrWords = asr.words;
       if (!o._words) await fs.writeFile(path.join(o.songDir, 'asr.json'), JSON.stringify({ words: asr.words })).catch(() => {});
     } catch (e) { asrErr = e; }
+    // 5-2) 가사 강제 정렬: 입력한 가사를 기준으로 음절마다 불린 시각을 찾는다.
+    //      받아쓰기가 들은 시각은 길잡이로만 쓴다(멀리 벗어나면 값을 조금 치른다). 받아쓰기가 없어도 맞출 수 있다.
+    let fa = null;
+    if (units.length && gridNotes && o.alignModelPath && !o._noAlign) {
+      try {
+        const anchorTimes = asr && asr.words.length ? unitTimes(units, asr.words).times : null;
+        fa = await alignLyricsAudio(voc16, units, o.alignModelPath, { track, emis: o._emis, anchorTimes, onProgress: (r) => progress('lyrics', 0.92 + 0.03 * r), ...(o._align || {}) });
+        const found = fa.times.filter((x) => x.t !== null).length;
+        if (found < units.length * 0.4 || fa.meanScore < -5) fa = null; // 가사와 노래가 너무 다르다
+      } catch (e) { fa = null; }
+    }
     try {
       if (!asr && !fa) throw asrErr;
       const words = asr ? asr.words : [];
@@ -390,7 +480,12 @@ export async function transcribe(o) {
           }
           const sung = times.filter((x) => !x.skipped).length;
           lyricMatch = sung / units.length;
-          sync = syncLyrics(gridNotes, units, words, { secOfTick, grid, times, matched: lyricMatch, ...(o.grid === '16' ? { oddSplit: 0.04 } : {}), ...(o._sync || {}) });
+          const sopt = { secOfTick, grid, times, matched: lyricMatch, ...(o.grid === '16' ? { oddSplit: 0.04 } : {}), ...(o._sync || {}) };
+          sync = syncLyrics(gridNotes, units, words, sopt);
+          // 자리가 모자라 빠진 음절이 있으면: 쉼표 자리에도 놓아 보고, 8분 격자였다면 16분 자리까지 써 본다. 그래도 남으면 앞 음표에 함께 적는다
+          if (sync.dropped > 0) { const s2 = syncLyrics(gridNotes, units, words, { ...sopt, restCands: true }); if (s2.dropped < sync.dropped) sync = s2; }
+          if (sync.dropped > 0 && grid === 2 && o.grid !== '8') { const s3 = syncLyrics(gridNotes, units, words, { ...sopt, grid: 1, restCands: true, oddSplit: 0.3 }); if (s3.dropped < sync.dropped) { sync = s3; grid = 1; } }
+          if (sync.dropped > 0) { const s4 = syncLyrics(gridNotes, units, words, { ...sopt, grid, restCands: true, ...(grid === 1 && sopt.grid === 2 ? { oddSplit: 0.3 } : {}), mergeDropped: true }); if ((s4.merged || 0) > 0) sync = s4; }
           lyricsMethod = 'align';
           if (sync.skipped) lyricsNote = `가사 ${units.length}음절 가운데 ${sync.skipped}음절은 노래에서 찾지 못해 악보에 넣지 않았습니다(가사에는 있지만 부르지 않았거나 다르게 부른 줄).`;
         } else {
@@ -403,8 +498,9 @@ export async function transcribe(o) {
             lyricsMethod = 'heard';
           }
         }
-        lyricSync = { method: lyricsMethod, total: units.length || sync.placed + sync.dropped, placed: sync.placed, dropped: sync.dropped, skipped: sync.skipped || 0, checked: sync.anchored, within: +sync.within.toFixed(3), meanAbsMs: Math.round(sync.meanAbsDt * 1000), alignScore: fa ? +fa.meanScore.toFixed(2) : undefined };
-        rawNotes = sync.notes.map((n) => ({ on: secOfTick(n.t), off: secOfTick(n.t + n.d), p: n.p, l: n.l, h: n.h, sec: n.sec }));
+        lyricSync = { method: lyricsMethod, total: units.length || sync.placed + sync.dropped, placed: sync.placed, dropped: sync.dropped - (sync.merged || 0), shared: sync.merged || 0, skipped: sync.skipped || 0, checked: sync.anchored, within: +sync.within.toFixed(3), meanAbsMs: Math.round(sync.meanAbsDt * 1000), alignScore: fa ? +fa.meanScore.toFixed(2) : undefined };
+        rawNotes = sync.notes.map((n) => ({ on: secOfTick(n.t), off: secOfTick(n.t + n.d), p: n.p, l: n.l, h: n.h, sec: n.sec, ui: n.ui, um: n.um }));
+        if (o._debug) o._debug.sync = { units, fa, sync };
       } else {
         const al = alignLyrics(units, words);
         lyricMatch = al.matched;
@@ -418,13 +514,18 @@ export async function transcribe(o) {
     } catch (e) {
       if (!o._noAsr) lyricsNote = /memory|generation failed|media encoding/i.test(e?.message || '')
         ? '맥의 메모리가 모자라 가사를 음표 밑에 붙이지 못했습니다. 다른 무거운 앱을 닫고 「악보 도구 → 원곡에서 다시 받아 적기」를 눌러 주세요.'
-        : '가사 자동 배치를 건너뛰었습니다: ' + (e?.message || e);
+        : /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|EPIPE|응답 시간 초과/i.test((e?.message || '') + ' ' + (e?.cause?.code || e?.cause?.message || ''))
+          ? '모델 서버(MLX-Serve)에 연결하지 못해 가사를 음표 밑에 붙이지 못했습니다. MLX-Serve를 켠 뒤 「악보 도구 → 원곡에서 다시 받아 적기」를 눌러 주세요.'
+          : '가사 자동 배치를 건너뛰었습니다: ' + (e?.message || e);
     }
   }
 
   // 6) 격자 맞춤
   progress('score', 0.95);
-  const notes = quantize(rawNotes, tickOf, grid, tickSec);
+  let notes = quantize(rawNotes, tickOf, grid, tickSec, !!o._debug);
+  let pitchFixed = 0;
+  if (track && gridNotes && !o._noRefine) { const rf = refinePitches(notes, track, secOfTick, tuning, scaleUsed); notes = rf.notes; pitchFixed = rf.changed; }
+  if (o._debug) Object.assign(o._debug, { track, tuning, secOfTick, tickOf, beats, i0, voc16 });
 
   // 악보가 실제 노래 음높이와 겹치는 비율 (유성 구간 기준)
   let pitchMatch = 0;
@@ -483,12 +584,14 @@ export async function transcribe(o) {
       bars,
       minBars,
       notes, chords, sections,
+      ...(swing ? { swing } : {}),
       sync: { beats: syncBeats },
     },
     info: {
       duration, source, vocalRatio: +vocalRatio.toFixed(3), bpmMeasured: +bpmMeasured.toFixed(2), bpmRequested: o.bpm || null,
+      feel: feel.feel, swing, swingFrom: swingFrom || undefined, timeSigAuto: autoMeter ? `${ts.num}/${ts.den}` : undefined,
       tuningCents: Math.round(tuning * 100), pitchModel, pitchMatch: +pitchMatch.toFixed(3), downbeat, phaseScores, asrText, lyricMatch: +lyricMatch.toFixed(2), lyricsNote, lyricSync,
-      noteCount: notes.length, reusedVocals: reused,
+      noteCount: notes.length, pitchFixed, reusedVocals: reused,
     },
   };
   // 8) 연주 검증: 만든 악보를 실제로 연주해 원곡과 견준다
